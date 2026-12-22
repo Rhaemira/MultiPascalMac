@@ -41,6 +41,7 @@ public final class Scope: @unchecked Sendable {
 
 public struct ForallOp: Sendable {
     public var indexVariable: String
+    public var indexType: TypeInfo
     public var initial: Expression
     public var final: Expression
     public var grouping: Expression?
@@ -60,6 +61,23 @@ public struct ForkOp: Sendable {
     public var bodyScope: Scope
     public var bodyStart: Int
     public var bodyEnd: Int
+    /// When the forked statement is a procedure call `FORK Proc(args)`, arguments are
+    /// evaluated in the parent at fork time and the child starts directly in `Proc`.
+    public var callIndex: Int?
+    public var callArguments: [Argument]
+    public var callName: String?
+    public var sourceLine: Int
+    /// True for `FORK` (joined via `JOIN`), false for standalone `(@proc)` / `(Port ...)` statements.
+    public var tracksForJoin: Bool = true
+}
+
+public struct CaseArm: Sendable {
+    public let value: Expression
+    public let target: Int
+    public init(value: Expression, target: Int) {
+        self.value = value
+        self.target = target
+    }
 }
 
 public indirect enum Op: Sendable {
@@ -73,6 +91,8 @@ public indirect enum Op: Sendable {
     case call(Int, [Argument], String)
     case jump(Int)
     case jumpIfFalse(Expression, Int)
+    /// Evaluates the subject once, then branches to the matching arm.
+    case caseDispatch(Expression, [CaseArm], defaultTarget: Int?)
     case forall(ForallOp)
     case fork(ForkOp)
     /// End of a spawned body: terminates the child process.

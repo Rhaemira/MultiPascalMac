@@ -5,6 +5,5 @@ var a: array [1..4] of Integer;
 var i: Integer;
 begin
   forall i := 1 to 4 do (@(i - 1)) a[i] := %SELF;
-  join;
   writeln(a[1], ' ', a[4]);
 end.

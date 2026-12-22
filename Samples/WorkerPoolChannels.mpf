@@ -1,0 +1,53 @@
+program WorkerPoolChannels;
+(* Master-Worker task pool using Star multicomputer topology and Channels *)
+Architecture Star(4);
+const
+  NumWorkers = 3;
+  NumJobs = 6;
+var
+  taskChan: array[1..NumWorkers] of Channel of Integer;
+  replyChan: Channel of Integer;
+  workerIdx, jobIdx, total, part: Integer;
+
+procedure ChannelWorker(id: Integer);
+var job: Integer;
+begin
+  job := taskChan[id];
+  while job <> -1 do
+  begin
+    duration(15);
+    replyChan := job * job;
+    job := taskChan[id];
+  end;
+end;
+
+begin
+  total := 0;
+  for workerIdx := 1 to NumWorkers do
+    fork (@workerIdx Port taskChan[workerIdx]) ChannelWorker(workerIdx);
+
+  (* Round-robin dispatch jobs to workers *)
+  for jobIdx := 1 to NumJobs do
+  begin
+    workerIdx := ((jobIdx - 1) mod NumWorkers) + 1;
+    taskChan[workerIdx] := jobIdx;
+  end;
+
+  (* Send sentinel -1 to shut down each worker cleanly *)
+  for workerIdx := 1 to NumWorkers do
+    taskChan[workerIdx] := -1;
+
+  (* Gather one reply per job *)
+  (Port replyChan) begin
+    for jobIdx := 1 to NumJobs do
+    begin
+      part := replyChan;
+      total := total + part;
+    end;
+  end;
+
+  for workerIdx := 1 to NumWorkers do
+    join;
+
+  writeln('Jobs=', NumJobs, ' SumOfSquares=', total);
+end.

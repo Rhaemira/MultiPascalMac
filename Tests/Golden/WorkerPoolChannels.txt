@@ -1,0 +1,1 @@
+Jobs=6 SumOfSquares=91

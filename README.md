@@ -2,45 +2,109 @@
 
 **A native macOS workbench for the MPWin / Multi-Pascal teaching language.**
 
-Multi-Pascal Mac brings a classic parallel-programming teaching language into a modern SwiftUI/AppKit application. It includes a source editor, a Pascal-family front end, an interpreter, and a deterministic processor/process simulator for exploring how MPWin programs execute.
+Multi-Pascal Mac combines a Pascal-family source editor, compiler front end, interpreter, and deterministic multi-process / virtual-processor simulator in a single SwiftUI and AppKit application. It is designed for exploring how parallel programs are scheduled, synchronized, and executed—not for benchmarking native CPU threads.
 
-![Multi-Pascal Mac app icon](Sources/MultiPascalMac/Resources/AppIcon.png)
+<p align="center">
+  <a href="https://github.com/Rhaemira/MultiPascalMac/releases/latest"><strong>Download the latest release</strong></a>
+  ·
+  <a href="https://github.com/Rhaemira/MultiPascalMac/releases">All releases</a>
+  ·
+  <a href="docs/DISTRIBUTION.md">Build from source</a>
+</p>
 
-**Maintainer:** Amirali Yazdani  
-**Platform:** macOS 14 or later  
-**Implementation:** Swift, SwiftUI, AppKit, Swift Package Manager
+<p align="center">
+  <a href="https://github.com/Rhaemira/MultiPascalMac/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Rhaemira/MultiPascalMac/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
+  <img alt="Platform: macOS 14+" src="https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey">
+  <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-orange">
+<p align="center">
+  <img src="docs/screenshots/01-workspace.png" alt="Multi-Pascal Mac Workspace" width="850">
+</p>
 
-[Features](#features) · [Run the app](#run-the-macos-app) · [Command-line runner](#command-line-runner) · [Tests](#testing) · [Documentation](#documentation) · [Distribution](#build-a-dmg)
+**Maintainer:** Amirali Yazdani · **Platform:** macOS 14 or later · **Version line:** 1.1.0 development
 
-## Features
+> **Architecture:** The automated release workflow currently produces an Apple Silicon (arm64) DMG. The CI matrix also builds the app on an Intel macOS runner, but a separate Intel DMG is not yet published. Intel Macs can build the project from source natively.
 
-- Pascal/MPWin source editor with line numbers, syntax coloring, find, and ordinary editing shortcuts.
-- Compile diagnostics with source locations and caret context.
-- Step, continue, stop, reset, breakpoints, and process-state inspection.
-- MPWin constructs including `FORALL`, `FORK`/`JOIN`, grouping, processor placement, ports, channels, and spinlocks.
-- Integer, real, Boolean, and character values; arrays, records, pointers, named types, procedures, and functions within the supported dialect.
-- `READ` / `READLN` input from an input panel or file.
-- Architecture/topology visualization and configurable timing/scheduling parameters.
-- Processor activity timelines, process trees, event inspection, and virtual-time statistics.
-- A separate command-line runner for scripted examples and regression checks.
+## What it includes
 
-## Run the macOS app
+### A focused programming workspace
 
-Requirements:
+- Native source editor with themed line-number gutter, syntax highlighting, breakpoints, search, and source-line navigation.
+- Four editor color themes: **Xcode Dark**, **Xcode Light**, **Monokai**, and **Solarized Dark**.
+- Independent **System / Light / Dark** application appearance and **Blue / Purple / Emerald / Graphite** accent choices. Preferences persist between launches.
+- Minimalist unified macOS toolbar with subtle Liquid Glass status pills (macOS 26+, with translucent material fallback on macOS 14–15), translucent hairline-separated Inspector (`⌘⌥I`), categorized Samples menus, and quick Copy/Save Log actions.
+- Configurable editor font family and size, with ⌘+ / ⌘− zoom shortcuts and ⌘0 reset.
 
-- macOS 14 Sonoma or later.
-- Xcode with a Swift 6-capable toolchain, or a compatible Swift toolchain installed separately.
+<p align="center">
+  <img src="docs/screenshots/02-debugger.png" alt="Debugger" width="420">&nbsp;
+  <img src="docs/screenshots/03-processes.png" alt="Processes" width="420">
+</p>
+<p align="center">
+  <img src="docs/screenshots/04-activity.png" alt="Activity" width="420">&nbsp;
+  <img src="docs/screenshots/05-settings.png" alt="Settings" width="420">
+</p>
+
+### Debug and inspect execution
+
+- Compile, Run, Stop, Continue, **Step Into**, and **Step Over**.
+- Source breakpoints with per-line hit counts.
+- A process-aware pause indicator, for example: `Paused · Line 6 · Process P3 · Processor 2`.
+- Variable snapshots, non-consuming channel queue/receiver state, and saved watch expressions for the selected process. Watch evaluation is read-only: routine calls and channel reads are deliberately not evaluated.
+- Process selection shared between the Processes inspector, debugger variables, and Activity filtering.
+- Processor workload graphs sourced from per-processor simulator counters, with every configured processor retained (including idle processors) and delayed intervals separated from busy work.
+- Processor activity timelines with selectable events that follow the corresponding process and source line. Delay intervals use processor-local virtual clocks; the timeline is not a globally synchronized wall-clock trace. Workload percentages are relative to the busiest simulated processor, not host CPU utilization.
+- In-app accent colors, editor theme/font preferences, and ⌘+ / ⌘− font-size shortcuts are independent of the macOS-wide accent preference.
+- A one-click jump back to the currently paused source statement.
+
+### Explore the MPWin model
+
+- MPWin constructs including `FORALL`, `FORK` / `JOIN`, grouping, processor placement, ports, channels, and spinlocks.
+- Integer, real, Boolean, and character values; arrays, records, pointers, named types, procedures, and functions within the implemented dialect.
+- `READ` / `READLN` from the input panel or a file.
+- Topology-aware communication delays, scheduling policies, timing parameters, process trees, event traces, and virtual-time metrics.
+- A command-line runner for repeatable examples and automated smoke tests.
+
+## Get started
+
+### Download
+
+Use the [latest GitHub Release](https://github.com/Rhaemira/MultiPascalMac/releases/latest) to download the DMG. A release is expected to include a SHA-256 checksum alongside the disk image. For public distribution, prefer a Developer ID-signed and notarized build; unsigned CI packages are development artifacts and may trigger Gatekeeper warnings.
+
+### Build and run from source
+
+Requirements: **macOS 14 Sonoma or later** and Xcode with a Swift 6-capable toolchain.
 
 1. Clone or download this repository.
 2. Open `Package.swift` in Xcode.
-3. Select the `MultiPascalMac` scheme and the **My Mac** run destination.
+3. Select the `MultiPascalMac` scheme and **My Mac** as the run destination.
 4. Build and run.
 
-The app bundle/DMG scripts are intended to run on macOS. The package's compiler core and command-line runner can also be tested on Linux, but Linux cannot verify the AppKit/SwiftUI interface.
+The app bundle and DMG scripts are macOS-only. The `MPWinCore` library, CLI runner, and core tests can also run on Linux; a Linux build cannot validate AppKit or SwiftUI behavior.
+
+## Included examples
+
+| Sample | Category | What it demonstrates | Expected program output |
+| --- | --- | --- | --- |
+| `HelloParallel.mpf` | Basics | Minimal `FORALL` program | `1 64` |
+| `ParallelMatrixMultiplication.mpf` | Basics | Row-parallel 8×8 matrix product | Checksum `2688` |
+| `Processors.mpf` | Basics | Explicit `@` processor placement | `0 3` |
+| `ReadExample.mpf` | Basics | `READ` / `READLN` | `Value=42` |
+| `RankSortParallel.mpf` | Parallel Sorts | Parallel RankSort with file input | `1 2 3 3 5 7 8 9` |
+| `MergeSortParallel.mpf` | Parallel Sorts | Recursive `FORK` / `JOIN` parallel merge sort | `1 3 7 11 15 19 28 42 55 64 80 99` |
+| `QuickSortParallel.mpf` | Parallel Sorts | Recursive `FORK` / `JOIN` parallel quicksort | `2 5 8 13 21 32 34 44 51 64 77 89` |
+| `OddEvenSortParallel.mpf` | Parallel Sorts | Lockstep `FORALL` odd–even transposition sort | `9 12 18 27 45 61 73 84` |
+| `BitonicSortParallel.mpf` | Parallel Sorts | Batcher bitonic sorting network on `Hypercube(3)` | `5 14 18 29 37 62 88 91` |
+| `ShearSortParallel.mpf` | Parallel Sorts | 2D mesh snake-order sort on `Mesh2(4)` | 4×4 snake grid `1..16` |
+| `WorkerPoolDynamic.mpf` | Worker Pools | Dynamic 1-for-1 `FORK` / `JOIN` pool + `Spinlock` | `6 21 45 78 120 171 231 300` |
+| `WorkerPoolChannels.mpf` | Worker Pools | Master–worker pool on `Star(4)` with channels | `Jobs=6 SumOfSquares=91` |
+| `Channels.mpf` | Channels | Channel communication (`FORK` + `JOIN`) | `42` |
+| `PipelineChannels.mpf` | Channels | 4-stage linear channel pipeline on `Line(4)` | `19 27 35 43` |
+
+See [`docs/SAMPLE_EXPECTED_OUTPUTS.md`](docs/SAMPLE_EXPECTED_OUTPUTS.md) for complete commands and expected output. Program output is written to standard output. Use `--stats` to write performance statistics to standard error; use `--trace` for processor activity events. Values depend on the configured simulator timing model. [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) records host-time measurements for the interpreter, distinct from simulated performance metrics.
 
 ## Command-line runner
 
-Build and run the interpreter from the repository root:
+From the repository root:
 
 ```sh
 swift build -c release
@@ -48,82 +112,69 @@ swift run mpwin Samples/HelloParallel.mpf
 swift run mpwin Samples/RankSortParallel.mpf --input Samples/RankSortParallel.in
 ```
 
-Available options:
+Options:
 
 ```text
 --input <file|->       Read READ/READLN input from a file or standard input
---time-limit <n>       Stop when the simulated time reaches n
+--time-limit <n>       Stop when simulated time reaches n
 --policy <policy>      round-robin, random, or shortest-job-first
 --seed <n>             Set the scheduler/variation seed
 --free                 Disable simulated timing costs
+--check                Parse and compile without executing
+--json                 Emit output, metrics, outcome, diagnostics and trace as JSON
+--trace                Write processor activity events to standard error
+--stats                Write performance statistics to standard error
 -h, --help             Display command-line help
 ```
 
-## Included samples
-
-| File | Demonstrates |
-|---|---|
-| `Samples/HelloParallel.mpf` | A minimal `FORALL` program |
-| `Samples/ParallelMatrixMultiplication.mpf` | Matrix work distributed among simulated processes |
-| `Samples/RankSortParallel.mpf` | RankSort using `FORALL` and file-provided input |
-| `Samples/Processors.mpf` | Explicit processor placement |
-| `Samples/Channels.mpf` | Channel communication |
-| `Samples/ReadExample.mpf` | `READ` / `READLN` input |
-
-## Testing
-
-Run the core test suite with:
+## Test and validate
 
 ```sh
 swift test
-```
-
-Build the release products with:
-
-```sh
 swift build -c release
+Scripts/check-golden.sh .build/release/mpwin
+Scripts/check-cli.sh .build/release/mpwin
+Scripts/benchmark.sh .build/release/mpwin
 ```
 
-The tests cover parser grammar and precedence, declarations and types, built-in functions, arithmetic and overflow handling, loops, arrays/records/pointers, channels, process creation and synchronization, processor placement, input, simulated timing, and invalid or oversized source constructs.
+GitHub Actions runs the core tests, builds all three SwiftPM products, compares every bundled sample against exact golden files, and packages an unsigned DMG on the macOS 26 runner. The CI matrix uses macOS 15, macOS 26 Apple Silicon, and macOS 26 Intel. The app's deployment target remains macOS 14; see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for the runtime validation boundary.
 
-GitHub Actions runs the tests and release build on a macOS runner and smoke-tests the bundled sample programs. The native UI should additionally be launched and exercised on macOS before a release.
+Before publishing a release, also run the macOS GUI checklist in [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md), including appearance/theme switching, debugger controls, editor focus, and window resizing.
 
-## How the simulator models parallelism
+## How parallelism is modeled
 
-The current machine is a **deterministic, single-threaded interpreter/simulator**. It schedules multiple simulated processes across virtual processors and derives parallel elapsed time from each processor's modeled workload. The app does not create one native operating-system thread per simulated processor.
+The machine is a **deterministic, single-threaded interpreter/simulator**. It schedules several simulated processes across virtual processors and estimates parallel elapsed time from each processor's modeled workload. It does **not** create one native operating-system thread per simulated processor.
 
-Processor activity and speedup values represent simulated cost units. They are not measurements of host CPU utilization or real wall-clock parallel performance, and the timing model has not been fully calibrated against the original Windows MPWin executable.
+Processor activity and speedup represent simulated cost units—not host CPU utilization or measured native parallel speed. The timing model has not been fully calibrated against the original Windows MPWin executable.
 
-## Language compatibility
+## Architecture and language compatibility
 
-Multi-Pascal Mac implements a documented subset of the MPWin / Multi-Pascal dialect. It is not a general-purpose compiler for every Pascal dialect, and compatibility with every historical MPWin program is not guaranteed. Unsupported constructs are documented and should be reported rather than assumed to work.
-
-The recovered language notes and known limitations are documented in:
-
-- [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) — supported areas, limits, and validation scope.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — component diagram and execution flow.
+- [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) — supported constructs, known limits, and validation scope.
+- [`docs/TIMING_MODEL.md`](docs/TIMING_MODEL.md) — configurable costs, virtual clocks, communication hop rules and scheduling estimates.
 - [`docs/MPWinSpec.md`](docs/MPWinSpec.md) — recovered language and runtime notes, with source references.
 - [`docs/COMPILER_CHOICES.md`](docs/COMPILER_CHOICES.md) — research into possible external compiler components.
 - [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — project structure and development commands.
 
-For example, enumerated types, subrange types, sets, packed arrays, variant records, files, and string variables are outside the recovered MPWin subset. String literals and output are supported. Safety limits currently cap simulated storage at 1,000,000 words and process creation at 10,000 processes.
+Multi-Pascal Mac implements a documented subset of the MPWin / Multi-Pascal dialect. It is not a general-purpose compiler for every Pascal dialect, and compatibility with every historical MPWin program is not guaranteed. Enumerated types, subrange types, sets, packed arrays, variant records, files, and string variables are outside the recovered subset. String literals and output are supported. Safety limits currently cap simulated storage at 1,000,000 words and process creation at 10,000 processes.
 
 ## Build a DMG
 
-To create a local development app bundle and DMG on macOS:
+On macOS:
 
 ```sh
 chmod +x BuildMacApp.command PackageDMG.command
 ./PackageDMG.command
 ```
 
-The output is written to `dist/Multi-Pascal-Mac-1.1-Amirali-Yazdani.dmg`. The default build is **unsigned** and intended for development/testing. For a public release, use a Developer ID Application identity and notarize both the app and DMG. See [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md) for setup, commands, verification, and troubleshooting.
+The output is `dist/Multi-Pascal-Mac-1.1.0-Amirali-Yazdani.dmg` by default. Override the version with `VERSION=1.2.0 ./PackageDMG.command`. A local build is unsigned unless signing variables are configured. See [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md) for manual signing/notarization and the automated tag-triggered release workflow.
 
-## Privacy
+## Privacy, license, and citation
 
-The app processes source code and input locally. It does not include analytics or telemetry in the current implementation. Source files are opened and saved only through user-initiated file panels. See [`PRIVACY.md`](PRIVACY.md).
-
-## License and acknowledgements
+Source code and input are processed locally; the current implementation does not include analytics or telemetry. See [`PRIVACY.md`](PRIVACY.md).
 
 Original code in this repository is released under the MIT License; see [`LICENSE`](LICENSE). The implementation is a clean-room reimplementation informed by the historical MPWin documentation and examples referenced in [`docs/MPWinSpec.md`](docs/MPWinSpec.md). The original MPWin application and its manuals are not included.
+
+For academic citation, see [`CITATION.cff`](CITATION.cff).
 
 Copyright © 2026 Amirali Yazdani.

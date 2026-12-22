@@ -14,6 +14,8 @@ public struct TimingModel: Sendable, Equatable {
     public var channelOperation: Int = 3
     /// Communication link delay, applied once per processor hop (default 10).
     public var linkDelay: Int = 10
+    /// Number of values a channel packet buffer may hold (MPWin default: 3).
+    public var packetSize: Int = 3
     /// Cost of acquiring or releasing a spinlock.
     public var spinlockOperation: Int = 3
     /// Cost of a `Lock` that has to wait: charged per poll attempt.
@@ -55,6 +57,7 @@ public struct TimingModel: Sendable, Equatable {
         model.contextSwitch = 0
         model.channelOperation = 0
         model.linkDelay = 0
+        model.packetSize = 3
         model.spinlockOperation = 0
         model.spinlockPoll = 0
         model.lockAcquire = 0
@@ -81,7 +84,7 @@ public struct TimingModel: Sendable, Equatable {
         case .assign: return statement + copy
         case .call: return call
         case .jump: return 0
-        case .jumpIfFalse: return conditional
+        case .jumpIfFalse, .caseDispatch: return conditional
         case .read: return readStatement
         case .write: return writeStatement
         case .duration: return durationStatement
@@ -95,17 +98,7 @@ public struct TimingModel: Sendable, Equatable {
         }
     }
 
-    /// Parallel-time cost charged to the running process for one statement.
-    public func parallelCost(of op: Op) -> Int {
-        switch op {
-        case .forall, .fork:
-            return processCreation
-        case .spawnEnd:
-            return 0
-        default:
-            return sequentialCost(of: op)
-        }
-    }
+
 }
 
 // MARK: - Scheduler policy

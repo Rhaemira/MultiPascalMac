@@ -13,7 +13,6 @@ public struct Loader {
     private var constants: [String: Binding] = [:]
     private var nextAddress = 0
     private var globalSegment: [Segment] = []
-    private var executableLines: Set<Int> = []
     /// Main program is routine 0; declared routines follow at 1...n.
     private var routineIndexByName: [String: [Int]] = [:]
 
@@ -29,6 +28,8 @@ public struct Loader {
     // MARK: - Build
 
     private mutating func build() throws -> CompiledProgram {
+        try validateTopLevelDeclarations()
+
         // 1. Constants are populated before resolving named types because array
         // bounds and other type expressions may legally refer to earlier constants.
         // Values only need literal/previous-constant evaluation at this stage;
@@ -88,11 +89,14 @@ public struct Loader {
         }
         let mainRoutine = try compileMain(globalScope: globalScope)
 
-        // Derive breakpointable lines from the final compiled source maps.
-        // StatementCompiler modifies a value-copy of Loader, so its
-        // executable-line annotations do not propagate back to this instance.
+        // StatementCompiler works with a value-copy of Loader, so executable-line
+        // annotations recorded during code generation do not flow back into this
+        // Loader instance. Derive the authoritative set from the final source map
+        // instead: every emitted instruction with a positive source line is a valid
+        // breakpoint location. This also covers procedure bodies and generated loop
+        // instructions without relying on mutable side-channel bookkeeping.
         let allRoutines = [mainRoutine] + compiled
-        executableLines = Set(allRoutines.flatMap(\.lines).filter { $0 > 0 })
+        let executableLines = Set(allRoutines.flatMap(\.lines).filter { $0 > 0 })
 
         let architecture = try unit.architecture.map { spec in
             let total = spec.topology.processorCount(parameter: spec.parameter)
@@ -131,8 +135,14 @@ public struct Loader {
         case .boolean: return .boolean
         case .char: return .character
         case .spinlock: return .spinlock
-        case .channelOf(let element, _):
-            return .channelOf(try resolve(element))
+        case .channelOf(let element, let location):
+            let resolvedElement = try resolve(element)
+            if resolvedElement.containsChannel {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "One of the following illegal use of channel: nested channel definition, indexing a channel, applying a field selector to a channel.",
+                    location))
+            }
+            return .channelOf(resolvedElement)
         case .pointer(let target, _):
             return .pointer(try resolve(target))
         case .named(let name, let location):
@@ -201,6 +211,7 @@ public struct Loader {
         switch value {
         case .integer(let result): return result
         case .boolean(let flag): return flag ? 1 : 0
+        case .character(let ch): return Int(ch.unicodeScalars.first?.value ?? 0)
         default:
             throw MPWinError.semantic(Diagnostic(.error,
                 "The bounds of the index in the array definition exhibits one of the following errors: lower exveeds upper bound, types of bounds do not much, type is real, index range exceedsthe limit 32767.",
@@ -232,7 +243,11 @@ public struct Loader {
                 location))
         case .unary("-", let inner, let location):
             switch try constantValue(inner) {
-            case .integer(let value): return .integer(-value)
+            case .integer(let value):
+                guard value != Int.min else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Integer constant overflow.", location))
+                }
+                return .integer(-value)
             case .real(let value): return .real(-value)
             default:
                 throw MPWinError.semantic(Diagnostic(.error,
@@ -277,6 +292,45 @@ public struct Loader {
         }
     }
 
+    // MARK: - Declaration validation
+
+    private func typeLocation(_ node: TypeNode) -> SourceLocation {
+        switch node {
+        case .named(_, let location), .integer(let location), .real(let location),
+             .boolean(let location), .char(let location), .channelOf(_, let location),
+             .spinlock(let location), .array(_, _, _, let location),
+             .record(_, let location), .pointer(_, let location):
+            return location
+        }
+    }
+
+    private func validateTopLevelDeclarations() throws {
+        var declarations: [String: SourceLocation] = [:]
+        func add(_ name: String, at location: SourceLocation) throws {
+            let key = name.lowercased()
+            guard declarations[key] == nil else {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "Duplicate declaration of '\(name)'.", location))
+            }
+            declarations[key] = location
+        }
+
+        for declaration in unit.constants {
+            try add(declaration.name, at: declaration.value.location)
+        }
+        for declaration in unit.types {
+            try add(declaration.name, at: typeLocation(declaration.type))
+        }
+        for declaration in unit.globals {
+            for name in declaration.names {
+                try add(name, at: typeLocation(declaration.type))
+            }
+        }
+        for routine in unit.routines {
+            try add(routine.name, at: routine.location)
+        }
+    }
+
     // MARK: - Routine compilation
 
     private mutating func compileRoutine(_ routine: RoutineDecl, parent: Scope) throws -> CompiledRoutine {
@@ -288,8 +342,29 @@ public struct Loader {
         var resultType: TypeInfo = .integer
         var parameters: [RoutineParameter] = []
 
+        func insertLocalName(_ name: String, binding: Binding, at location: SourceLocation) throws {
+            let key = name.lowercased()
+            guard table[key] == nil else {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "Duplicate declaration of '\(name)' in routine '\(routine.name)'.", location))
+            }
+            if case .constant? = parent.lookup(key) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "A local declaration cannot shadow constant '\(name)'.", location))
+            }
+            if case .typeAlias? = parent.lookup(key) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "A variable cannot shadow type identifier '\(name)'.", location))
+            }
+            table[key] = binding
+        }
+
         for param in routine.params {
             let type = try resolve(param.type)
+            if (param.isChannel || type.containsChannel) && !param.isVar {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "Channel parameters must be declared VAR.", routine.location))
+            }
             let binding: Binding
             if param.isVar {
                 binding = .varParam(varParams, type)
@@ -299,20 +374,20 @@ public struct Loader {
                 slot += max(1, type.footprint)
                 valueParams += 1
             }
-            table[param.name.lowercased()] = binding
+            try insertLocalName(param.name, binding: binding, at: typeLocation(param.type))
             parameters.append(RoutineParameter(name: param.name, binding: binding))
         }
         for local in routine.locals {
             let type = try resolve(local.type)
             for name in local.names {
-                table[name.lowercased()] = .localSlot(slot, type)
+                try insertLocalName(name, binding: .localSlot(slot, type), at: typeLocation(local.type))
                 slot += max(1, type.footprint)
             }
         }
         if routine.isFunction {
             resultType = try routine.resultType.map { try resolve($0) } ?? typeOfLiteral(.integer(0))
             resultSlot = slot
-            table[routine.name.lowercased()] = .functionResult(slot, resultType)
+            try insertLocalName(routine.name, binding: .functionResult(slot, resultType), at: routine.location)
             slot += max(1, resultType.footprint)
         }
 
@@ -370,17 +445,461 @@ public struct Loader {
         try resolve(node)
     }
 
+    fileprivate mutating func validateAssignment(_ target: Expression, _ value: Expression,
+                                                 scope: Scope) throws {
+        let targetType = try writableTargetType(target, scope: scope)
+        let expectedType: TypeInfo
+        if case .channelOf(let elementType) = targetType {
+            expectedType = elementType
+        } else {
+            expectedType = targetType
+        }
+        let valueType = try expressionType(value, scope: scope)
+        guard isAssignable(valueType, to: expectedType) else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "Cannot assign value of type \(valueType) to \(expectedType).", value.location))
+        }
+    }
+
+    fileprivate mutating func validateBooleanCondition(_ expression: Expression,
+                                                        scope: Scope) throws {
+        let type = try expressionType(expression, scope: scope)
+        guard type == .boolean else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "A condition must have BOOLEAN type.", expression.location))
+        }
+    }
+
+    fileprivate mutating func validateExpression(_ expression: Expression,
+                                                 scope: Scope) throws -> TypeInfo {
+        try expressionType(expression, scope: scope)
+    }
+
+    fileprivate func isOrdinalType(_ type: TypeInfo) -> Bool {
+        type == .integer || type == .character || type == .boolean
+    }
+
+    fileprivate mutating func validateLockTarget(_ target: Expression, scope: Scope) throws {
+        let targetType = try writableTargetType(target, scope: scope)
+        guard targetType == .spinlock else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "LOCK and UNLOCK require a SPINLOCK variable.", target.location))
+        }
+    }
+
+    fileprivate mutating func validatePointerTarget(_ target: Expression, scope: Scope) throws {
+        let targetType = try writableTargetType(target, scope: scope)
+        guard case .pointer = targetType else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "NEW and DISPOSE can be used only with pointer variables.", target.location))
+        }
+    }
+
+    fileprivate mutating func validateIntegerExpression(_ expression: Expression, message: String, scope: Scope) throws {
+        let type = try expressionType(expression, scope: scope)
+        guard type == .integer else {
+            throw MPWinError.semantic(Diagnostic(.error, message, expression.location))
+        }
+    }
+
+    fileprivate mutating func validatePortExpression(_ expression: Expression, scope: Scope) throws {
+        let targetType = try writableTargetType(expression, scope: scope)
+        guard targetType.containsChannel else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "A PORT specification must reference a channel variable or channel array.", expression.location))
+        }
+    }
+
+    fileprivate func resolveOrdinalLoopVariable(_ variable: String, at location: SourceLocation, scope: Scope) throws -> (Binding, TypeInfo) {
+        guard let existing = scope.lookup(variable) else {
+            throw MPWinError.semantic(Diagnostic(.error, "Error in Variable Name", location))
+        }
+        let loopType = bindingType(existing)
+        guard isOrdinalType(loopType) else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "A FOR loop variable must have an ordinal type (INTEGER, CHAR, or BOOLEAN).", location))
+        }
+        switch existing {
+        case .global, .localSlot, .varParam, .functionResult, .loopIndex:
+            return (existing, loopType)
+        case .constant, .typeAlias:
+            throw MPWinError.semantic(Diagnostic(.error, "Error in Variable Name", location))
+        }
+    }
+
+    fileprivate mutating func validateLoopBounds(_ initial: Expression, _ final: Expression,
+                                                 expectedType: TypeInfo, at location: SourceLocation,
+                                                 scope: Scope) throws {
+        let initType = try expressionType(initial, scope: scope)
+        let finalType = try expressionType(final, scope: scope)
+        guard initType == expectedType && finalType == expectedType else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "Loop bounds must match the loop control variable type.", location))
+        }
+    }
+
+    fileprivate mutating func validateReadTargets(_ targets: [Expression], scope: Scope) throws {
+        for target in targets {
+            let targetType = try writableTargetType(target, scope: scope)
+            guard targetType == .integer || targetType == .real || targetType == .character else {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "READ and READLN support INTEGER, REAL, and CHAR targets.", target.location))
+            }
+        }
+    }
+
+    fileprivate mutating func validateWriteItems(_ items: [WriteItem], scope: Scope) throws {
+        for item in items {
+            _ = try expressionType(item.value, scope: scope)
+            if let width = item.width {
+                let widthType = try expressionType(width, scope: scope)
+                guard widthType == .integer else {
+                    throw MPWinError.semantic(Diagnostic(.error,
+                        "In a statement of the form WRITE(V:X:Y) or WRITE(V:X) both expressions X and Y must be INTEGER.",
+                        width.location))
+                }
+            }
+            if let decimals = item.decimals {
+                let decimalsType = try expressionType(decimals, scope: scope)
+                guard decimalsType == .integer else {
+                    throw MPWinError.semantic(Diagnostic(.error,
+                        "In a statement of the form WRITE(V:X:Y) or WRITE(V:X) both expressions X and Y must be INTEGER.",
+                        decimals.location))
+                }
+            }
+        }
+    }
+
+    private mutating func rawBaseType(_ expression: Expression, scope: Scope) throws -> TypeInfo? {
+        switch expression {
+        case .identifier(let name, _):
+            guard let binding = scope.lookup(name) else { return nil }
+            return bindingType(binding)
+        case .fieldAccess(let base, let field, _):
+            let baseType = try rawBaseType(base, scope: scope)
+            return baseType?.field(named: field)?.type
+        case .index(let base, let indices, _):
+            guard let baseType = try rawBaseType(base, scope: scope) else { return nil }
+            if case .pointer(let pointee) = baseType { return pointee }
+            return baseType.droppingDimensions(indices.count)
+        case .dereference(let pointer, _):
+            guard case .pointer(let pointee) = try rawBaseType(pointer, scope: scope) else { return nil }
+            return pointee
+        default:
+            return nil
+        }
+    }
+
+    fileprivate mutating func validateRoutineCall(_ name: String, arguments: [Argument],
+                                                  location: SourceLocation, scope: Scope,
+                                                  expressionUse: Bool) throws -> TypeInfo {
+        guard let index = routineIndex(named: name),
+              let declaration = routineDeclaration(at: index) else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "Undefined routine '\(name)'.", location))
+        }
+        guard declaration.isFunction == expressionUse else {
+            let shape = expressionUse ? "A procedure cannot be used as an expression." :
+                                        "A function must be used as an expression."
+            throw MPWinError.semantic(Diagnostic(.error, shape, location))
+        }
+        guard declaration.params.count == arguments.count else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "Wrong argument count in call to '\(name)'. Expected \(declaration.params.count), got \(arguments.count).",
+                location))
+        }
+        for (parameter, argument) in zip(declaration.params, arguments) {
+            let expected = try resolve(parameter.type)
+            let actual = try expressionType(argument.value, scope: scope)
+            if parameter.isVar {
+                let actualTarget = try writableTargetType(argument.value, scope: scope)
+                guard actualTarget == expected else {
+                    throw MPWinError.semantic(Diagnostic(.error,
+                        "Wrong argument type for VAR parameter '\(parameter.name)' in call to '\(name)'.",
+                        argument.value.location))
+                }
+            } else if !isAssignable(actual, to: expected) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "Wrong argument type for parameter '\(parameter.name)' in call to '\(name)'.",
+                    argument.value.location))
+            }
+        }
+        return try declaration.resultType.map { try resolve($0) } ?? .integer
+    }
+
+    private func routineDeclaration(at index: Int) -> RoutineDecl? {
+        let offset = index - 1
+        guard offset >= 0, offset < unit.routines.count else { return nil }
+        return unit.routines[offset]
+    }
+
+    private func bindingType(_ binding: Binding) -> TypeInfo {
+        switch binding {
+        case .global(_, let type), .constant(_, let type), .localSlot(_, let type),
+             .varParam(_, let type), .typeAlias(let type), .functionResult(_, let type),
+             .loopIndex(_, let type): return type
+        }
+    }
+
+    fileprivate func isAssignable(_ actual: TypeInfo, to expected: TypeInfo) -> Bool {
+        actual == expected || (actual == .integer && expected == .real) ||
+            (actual == .pointer(.integer) && { if case .pointer = expected { return true }; return false }())
+    }
+
+    private mutating func expressionType(_ expression: Expression, scope: Scope) throws -> TypeInfo {
+        switch expression {
+        case .integerLiteral: return .integer
+        case .realLiteral: return .real
+        case .stringLiteral(let value, _): return value.count == 1 ? .character : .array(element: .character, lower: [1], upper: [value.count])
+        case .booleanLiteral: return .boolean
+        case .nilLiteral: return .pointer(.integer)
+        case .identifier(let name, let location):
+            guard let binding = scope.lookup(name) else {
+                if let index = routineIndex(named: name),
+                   let declaration = routineDeclaration(at: index), declaration.isFunction {
+                    guard declaration.params.isEmpty else {
+                        throw MPWinError.semantic(Diagnostic(.error,
+                            "Function '\(name)' requires \(declaration.params.count) argument(s).", location))
+                    }
+                    return try declaration.resultType.map { try resolve($0) } ?? .integer
+                }
+                throw MPWinError.semantic(Diagnostic(.error, "Undefined identifier '\(name)'.", location))
+            }
+            if case .typeAlias = binding {
+                throw MPWinError.semantic(Diagnostic(.error, "Type identifier '\(name)' is not a value.", location))
+            }
+            let type = bindingType(binding)
+            if case .channelOf(let elementType) = type { return elementType }
+            return type
+        case .unary(let operation, let operand, let location):
+            let type = try expressionType(operand, scope: scope)
+            switch operation.lowercased() {
+            case "+", "-":
+                guard type.isNumeric else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Unary '\(operation)' requires a numeric operand.", location))
+                }
+                return type
+            case "not":
+                guard type == .boolean || type == .integer else {
+                    throw MPWinError.semantic(Diagnostic(.error, "NOT requires BOOLEAN or INTEGER.", location))
+                }
+                return type
+            case "chan?":
+                let targetType: TypeInfo
+                do {
+                    targetType = try writableTargetType(operand, scope: scope)
+                } catch {
+                    throw MPWinError.semantic(Diagnostic(.error, "CHAN? requires a channel variable.", location))
+                }
+                guard case .channelOf = targetType else {
+                    throw MPWinError.semantic(Diagnostic(.error, "CHAN? requires a channel variable.", location))
+                }
+                return .boolean
+            default:
+                throw MPWinError.semantic(Diagnostic(.error, "Invalid unary operator '\(operation)'.", location))
+            }
+        case .binary(let operation, let lhs, let rhs, let location):
+            let left = try expressionType(lhs, scope: scope)
+            let right = try expressionType(rhs, scope: scope)
+            switch operation.lowercased() {
+            case "+", "-", "*":
+                guard left.isNumeric && right.isNumeric else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Operator '\(operation)' requires numeric operands.", location))
+                }
+                return left == .real || right == .real ? .real : .integer
+            case "/":
+                guard left.isNumeric && right.isNumeric else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Operator '/' requires numeric operands.", location))
+                }
+                return .real
+            case "div", "mod", "shl", "shr":
+                guard left == .integer && right == .integer else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Operator '\(operation)' requires INTEGER operands.", location))
+                }
+                return .integer
+            case "and", "or", "xor":
+                guard (left == .integer && right == .integer) || (left == .boolean && right == .boolean) else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Operator '\(operation)' requires matching INTEGER or BOOLEAN operands.", location))
+                }
+                return left
+            case "=", "<>", "<", "<=", ">", ">=":
+                let comparable = (left.isNumeric && right.isNumeric) || left == right &&
+                    (left == .boolean || left == .character)
+                guard comparable else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Incompatible types for comparison.", location))
+                }
+                return .boolean
+            default:
+                throw MPWinError.semantic(Diagnostic(.error, "Invalid operator '\(operation)'.", location))
+            }
+        case .fieldAccess(let base, let field, let location):
+            let type = try expressionType(base, scope: scope)
+            if case .channelOf = try rawBaseType(base, scope: scope) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "One of the following illegal use of channel: nested channel definition, indexing a channel, applying a field selector to a channel.",
+                    location))
+            }
+            guard let match = type.field(named: field) else {
+                throw MPWinError.semantic(Diagnostic(.error, "Unknown record field '\(field)'.", location))
+            }
+            if case .channelOf(let elementType) = match.type { return elementType }
+            return match.type
+        case .index(let base, let indices, let location):
+            let type = try expressionType(base, scope: scope)
+            if case .channelOf = try rawBaseType(base, scope: scope) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "One of the following illegal use of channel: nested channel definition, indexing a channel, applying a field selector to a channel.",
+                    location))
+            }
+            if case .pointer(let target) = type, indices.count == 1 {
+                let indexType = try expressionType(indices[0], scope: scope)
+                guard indexType == .integer else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Pointer indices must be INTEGER.", indices[0].location))
+                }
+                if case .channelOf(let elementType) = target { return elementType }
+                return target
+            }
+            guard case .array = type, indices.count == type.rank else {
+                throw MPWinError.semantic(Diagnostic(.error, "Invalid array subscript count.", location))
+            }
+            for index in indices {
+                let indexType = try expressionType(index, scope: scope)
+                guard isOrdinalType(indexType) else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Array indices must be an ordinal type (INTEGER, CHAR, or BOOLEAN).", index.location))
+                }
+            }
+            let resultType = type.droppingDimensions(indices.count)
+            if case .channelOf(let elementType) = resultType { return elementType }
+            return resultType
+        case .dereference(let pointer, let location):
+            let type = try expressionType(pointer, scope: scope)
+            if case .channelOf = try rawBaseType(pointer, scope: scope) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "One of the following illegal use of channel: nested channel definition, indexing a channel, applying a field selector to a channel.",
+                    location))
+            }
+            guard case .pointer(let pointee) = type else {
+                throw MPWinError.semantic(Diagnostic(.error, "Cannot dereference a non-pointer value.", location))
+            }
+            if case .channelOf(let elementType) = pointee { return elementType }
+            return pointee
+        case .builtinCall(let builtin, let arguments, let location):
+            let expectedCount: Int
+            switch builtin {
+            case .selfProcess, .myid, .clock, .seqtime, .eof, .eoln: expectedCount = 0
+            default: expectedCount = 1
+            }
+            guard arguments.count == expectedCount else {
+                throw MPWinError.semantic(Diagnostic(.error, "Wrong argument count for built-in function.", location))
+            }
+            let types = try arguments.map { try expressionType($0, scope: scope) }
+            switch builtin {
+            case .selfProcess, .myid, .seqtime: return .integer
+            case .clock: return .real
+            case .eof, .eoln: return .boolean
+            case .odd:
+                guard types[0] == .integer else { throw MPWinError.semantic(Diagnostic(.error, "ODD requires INTEGER.", location)) }
+                return .boolean
+            case .chr:
+                guard types[0] == .integer else { throw MPWinError.semantic(Diagnostic(.error, "CHR requires INTEGER.", location)) }
+                return .character
+            case .ord:
+                guard types[0] == .integer || types[0] == .character || types[0] == .boolean else {
+                    throw MPWinError.semantic(Diagnostic(.error, "ORD requires an ordinal value.", location))
+                }
+                return .integer
+            case .abs, .sqr:
+                guard types[0].isNumeric else {
+                    throw MPWinError.semantic(Diagnostic(.error, "ABS/SQR require an INTEGER or REAL expression.", location))
+                }
+                return types[0]
+            case .succ, .pred:
+                guard types[0] == .integer || types[0] == .character || types[0] == .boolean else {
+                    throw MPWinError.semantic(Diagnostic(.error, "SUCC/PRED require an ordinal argument.", location))
+                }
+                return types[0]
+            case .round, .trunc:
+                guard types[0].isNumeric else { throw MPWinError.semantic(Diagnostic(.error, "ROUND/TRUNC require numeric arguments.", location)) }
+                return .integer
+            case .sin, .cos, .exp, .ln, .sqrt, .arctan:
+                guard types[0].isNumeric else { throw MPWinError.semantic(Diagnostic(.error, "Mathematical function requires a numeric argument.", location)) }
+                return .real
+            }
+        case .call(let name, let arguments, let location):
+            return try validateRoutineCall(name, arguments: arguments, location: location,
+                                           scope: scope, expressionUse: true)
+        }
+    }
+
+    private mutating func writableTargetType(_ target: Expression, scope: Scope) throws -> TypeInfo {
+        switch target {
+        case .identifier(let name, let location):
+            guard let binding = scope.lookup(name) else {
+                throw MPWinError.semantic(Diagnostic(.error, "Undefined identifier '\(name)'.", location))
+            }
+            switch binding {
+            case .global, .localSlot, .varParam, .functionResult: return bindingType(binding)
+            case .constant:
+                throw MPWinError.semantic(Diagnostic(.error, "Cannot assign to constant '\(name)'.", location))
+            case .loopIndex:
+                throw MPWinError.semantic(Diagnostic(.error, "Cannot assign to a read-only loop index '\(name)'.", location))
+            case .typeAlias:
+                throw MPWinError.semantic(Diagnostic(.error, "A type identifier is not assignable.", location))
+            }
+        case .fieldAccess(let base, let field, let location):
+            _ = try writableTargetType(base, scope: scope)
+            let baseType = try expressionType(base, scope: scope)
+            if case .channelOf = try rawBaseType(base, scope: scope) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "One of the following illegal use of channel: nested channel definition, indexing a channel, applying a field selector to a channel.",
+                    location))
+            }
+            guard let result = baseType.field(named: field) else {
+                throw MPWinError.semantic(Diagnostic(.error, "Unknown record field '\(field)'.", location))
+            }
+            return result.type
+        case .index(let base, let indices, let location):
+            _ = try writableTargetType(base, scope: scope)
+            let baseType = try expressionType(base, scope: scope)
+            if case .channelOf = try rawBaseType(base, scope: scope) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "One of the following illegal use of channel: nested channel definition, indexing a channel, applying a field selector to a channel.",
+                    location))
+            }
+            if case .pointer(let targetType) = baseType, indices.count == 1 {
+                guard try expressionType(indices[0], scope: scope) == .integer else {
+                    throw MPWinError.semantic(Diagnostic(.error, "Pointer indices must be INTEGER.", indices[0].location))
+                }
+                return targetType
+            }
+            guard case .array = baseType, indices.count == baseType.rank else {
+                throw MPWinError.semantic(Diagnostic(.error, "Invalid array assignment target.", location))
+            }
+            for index in indices where !isOrdinalType(try expressionType(index, scope: scope)) {
+                throw MPWinError.semantic(Diagnostic(.error, "Array indices must be an ordinal type (INTEGER, CHAR, or BOOLEAN).", index.location))
+            }
+            return baseType.droppingDimensions(indices.count)
+        case .dereference(let pointer, let location):
+            let type = try expressionType(pointer, scope: scope)
+            if case .channelOf = try rawBaseType(pointer, scope: scope) {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "One of the following illegal use of channel: nested channel definition, indexing a channel, applying a field selector to a channel.",
+                    location))
+            }
+            guard case .pointer(let pointee) = type else {
+                throw MPWinError.semantic(Diagnostic(.error, "Cannot assign through a non-pointer value.", location))
+            }
+            return pointee
+        default:
+            throw MPWinError.semantic(Diagnostic(.error, "The left side of an assignment must be writable.", target.location))
+        }
+    }
+
     fileprivate func routineIndex(named name: String) -> Int? {
         routineIndexByName[name.lowercased()]?.first
     }
 
-    fileprivate mutating func noteExecutable(line: Int) {
-        if line > 0 { executableLines.insert(line) }
-    }
 
-    fileprivate mutating func noteExecutable(line: SourceLocation) {
-        noteExecutable(line: line.line)
-    }
 }
 
 // MARK: - Statement compiler
@@ -435,22 +954,31 @@ struct StatementCompiler {
     /// Compiles a statement list, honouring a leading `Var ... begin` declaration block.
     private mutating func compileBlock(_ statements: [Statement], scope blockScope: Scope) throws {
         var rest = statements[statements.startIndex...]
-        if case .declarationBlock(let decls, _) = rest.first {
+        if case .declarationBlock(let decls, let blockLocation) = rest.first {
             var table: [String: Binding] = [:]
             var slots: [(String, TypeInfo)] = []
             for decl in decls {
                 let type = try loader.typeInfo(for: decl.type)
                 for name in decl.names {
-                    table[name.lowercased()] = .localSlot(slotCount, type)
+                    let key = name.lowercased()
+                    guard table[key] == nil else {
+                        throw MPWinError.semantic(Diagnostic(.error,
+                            "Duplicate declaration of '\(name)' in block scope.", blockLocation))
+                    }
+                    if case .constant? = blockScope.lookup(key) {
+                        throw MPWinError.semantic(Diagnostic(.error,
+                            "A local declaration cannot shadow constant '\(name)'.", blockLocation))
+                    }
+                    table[key] = .localSlot(slotCount, type)
                     slots.append((name, type))
-                    slotCount += 1
+                    slotCount += max(1, type.footprint)
                 }
             }
             let inner = Scope(table: table, parent: blockScope)
-            emit(.declareBlock(inner, slots), 0)
+            emit(.declareBlock(inner, slots), blockLocation.line)
             rest = rest.dropFirst()
             try compileBlock(Array(rest), scope: inner)
-            emit(.leaveBlock, 0)
+            emit(.leaveBlock, blockLocation.line)
             return
         }
         for statement in rest {
@@ -472,14 +1000,14 @@ struct StatementCompiler {
             try compileBlock(list, scope: blockScope)
 
         case .assignment(let target, let value, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateAssignment(target, value, scope: blockScope)
             emit(.assign(target, value), line)
 
         case .procedureCall(let callee, let line):
-            try compileCall(callee, location: line)
+            try compileCall(callee, location: line, scope: blockScope)
 
         case .if(let condition, let thenBranch, let elseBranch, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateBooleanCondition(condition, scope: blockScope)
             let skipElse = emit(.jumpIfFalse(condition, 0), line)
             try compile(thenBranch, scope: blockScope)
             if let elseBranch {
@@ -492,7 +1020,7 @@ struct StatementCompiler {
             }
 
         case .while(let condition, let body, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateBooleanCondition(condition, scope: blockScope)
             let top = code.count
             let exitJump = emit(.jumpIfFalse(condition, 0), line)
             try compile(body, scope: blockScope)
@@ -500,7 +1028,7 @@ struct StatementCompiler {
             patchJumpIfFalse(exitJump, to: code.count)
 
         case .repeat(let body, let condition, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateBooleanCondition(condition, scope: blockScope)
             let top = code.count
             try compileBlock(body, scope: blockScope)
             emit(.jumpIfFalse(condition, top), line)
@@ -509,18 +1037,31 @@ struct StatementCompiler {
             try compileFor(variable, initial, final, ascending, body, line: line, scope: blockScope)
 
         case .case(let subject, let branches, let line):
-            loader.noteExecutable(line: line)
+            let subjectType = try loader.validateExpression(subject, scope: blockScope)
+            for (label, _) in branches {
+                if let label {
+                    let labelType = try loader.validateExpression(label, scope: blockScope)
+                    guard loader.isAssignable(labelType, to: subjectType) || loader.isAssignable(subjectType, to: labelType) else {
+                        throw MPWinError.semantic(Diagnostic(.error, "CASE labels must match the subject type.", label.location))
+                    }
+                }
+            }
+            let dispatch = reserve(line)
+            var arms: [CaseArm] = []
+            var defaultTarget: Int?
             var exits: [Int] = []
             for (label, branchBody) in branches {
-                var skip: Int?
                 if let label {
-                    skip = emit(.jumpIfFalse(.binary("=", subject, label, line), 0), line)
+                    arms.append(CaseArm(value: label, target: code.count))
+                } else {
+                    defaultTarget = code.count
                 }
                 try compileBlock(branchBody, scope: blockScope)
                 exits.append(emit(.jump(0), line))
-                if let skip { patchJumpIfFalse(skip, to: code.count) }
             }
-            for exit in exits { patchJump(exit, to: code.count) }
+            let end = code.count
+            for exit in exits { patchJump(exit, to: end) }
+            code[dispatch] = .caseDispatch(subject, arms, defaultTarget: defaultTarget)
 
         case .with(_, _, let line):
             // Never compile a WITH statement as though its record namespace were
@@ -530,65 +1071,55 @@ struct StatementCompiler {
                 line))
 
         case .forall(let header, let body, let line):
-            loader.noteExecutable(line: line)
             try compileSpawn(header: header, body: body, line: line, scope: blockScope)
 
         case .fork(let spawn, let line):
-            loader.noteExecutable(line: line)
-            try compileFork(spawn, processor: spawn.processor, line: line, scope: blockScope)
+            try compileFork(spawn, processor: spawn.processor, line: line, scope: blockScope, tracksForJoin: true)
 
         case .allocate(let processor, let spawn, let line):
-            loader.noteExecutable(line: line)
-            try compileFork(spawn, processor: processor, line: line, scope: blockScope)
+            try compileFork(spawn, processor: processor, line: line, scope: blockScope, tracksForJoin: false)
 
         case .port(let ports, let body, let line):
-            loader.noteExecutable(line: line)
             try compileFork(ProcessSpawn(ports: ports, body: body), processor: nil, line: line,
-                            scope: blockScope)
+                            scope: blockScope, tracksForJoin: false)
 
         case .join(let line):
-            loader.noteExecutable(line: line)
             emit(.join, line)
 
         case .duration(let value, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateIntegerExpression(value, message: "DURATION requires an INTEGER expression.", scope: blockScope)
             emit(.duration(value), line)
 
         case .lock(let target, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateLockTarget(target, scope: blockScope)
             emit(.lock(target), line)
 
         case .unlock(let target, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateLockTarget(target, scope: blockScope)
             emit(.unlock(target), line)
 
         case .seqoff(let line):
-            loader.noteExecutable(line: line)
             emit(.seqoff, line)
 
         case .seqon(let line):
-            loader.noteExecutable(line: line)
             emit(.seqon, line)
 
         case .read(let targets, let newline, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateReadTargets(targets, scope: blockScope)
             emit(.read(targets, newline), line)
 
         case .write(let items, let newline, let line):
-            loader.noteExecutable(line: line)
+            try loader.validateWriteItems(items, scope: blockScope)
             emit(.write(items, newline), line)
 
         case .pointerNew(let target, let line):
-            loader.noteExecutable(line: line)
+            try loader.validatePointerTarget(target, scope: blockScope)
             emit(.newPointer(target), line)
 
         case .pointerDispose(let target, let line):
-            loader.noteExecutable(line: line)
+            try loader.validatePointerTarget(target, scope: blockScope)
             emit(.dispose(target), line)
 
-        case .halt(let line):
-            loader.noteExecutable(line: line)
-            emit(.noop, line)
         }
     }
 
@@ -606,25 +1137,12 @@ struct StatementCompiler {
     private mutating func compileFor(_ variable: String, _ initial: Expression, _ final: Expression,
                                      _ ascending: Bool, _ body: Statement, line: SourceLocation,
                                      scope blockScope: Scope) throws {
-        loader.noteExecutable(line: line.line)
         // The loop variable keeps the binding it already has, so Pascal's semantics
         // (a shared variable is modified) are preserved.
         var table: [String: Binding] = [:]
         let privateLoop = parallelDepth > 0
-        guard let existing = blockScope.lookup(variable) else {
-            throw MPWinError.semantic(Diagnostic(.error, "Error in Variable Name", line))
-        }
-        let loopType = bindingType(existing)
-        guard loopType == .integer || loopType == .character || loopType == .boolean else {
-            throw MPWinError.semantic(Diagnostic(.error,
-                "A FOR loop variable must have an ordinal type (INTEGER, CHAR, or BOOLEAN).", line))
-        }
-        switch existing {
-        case .global, .localSlot, .varParam, .functionResult, .loopIndex:
-            break
-        case .constant, .typeAlias:
-            throw MPWinError.semantic(Diagnostic(.error, "Error in Variable Name", line))
-        }
+        let (existing, loopType) = try loader.resolveOrdinalLoopVariable(variable, at: line, scope: blockScope)
+        try loader.validateLoopBounds(initial, final, expectedType: loopType, at: line, scope: blockScope)
         if !privateLoop {
             table[variable.lowercased()] = existing
         } else {
@@ -670,28 +1188,32 @@ struct StatementCompiler {
 
     // MARK: Calls
 
-    private mutating func compileCall(_ callee: Expression, location: SourceLocation) throws {
+    private mutating func compileCall(_ callee: Expression, location: SourceLocation,
+                                      scope blockScope: Scope) throws {
         guard case .call(let name, let args, _) = callee else {
             throw MPWinError.semantic(Diagnostic(.error,
                 "Only a procedure call may appear as a standalone statement.", location))
         }
+        let _ = try loader.validateRoutineCall(name, arguments: args, location: location,
+                                               scope: blockScope, expressionUse: false)
         guard let index = loader.routineIndex(named: name) else {
-            throw MPWinError.semantic(Diagnostic(.error, "Error in Variable Name", location))
+            throw MPWinError.semantic(Diagnostic(.error, "Undefined routine '\(name)'.", location))
         }
-        loader.noteExecutable(line: location.line)
         emit(.call(index, args, name), location.line)
     }
 
     // MARK: Process spawning
 
-    private mutating func compileSpawn(header: ForallHeader, body: Statement, line: SourceLocation,
-                                       scope blockScope: Scope) throws {
-        var processor: Expression?
-        var ports: [Expression] = []
+    /// Peels any nested `(@proc)` / `(Port ...)` statement modifiers so all of them
+    /// apply to the spawned process instead of nesting extra spawns.
+    private func peelSpawnModifiers(
+        initialProcessor: Expression?,
+        initialPorts: [Expression],
+        body: Statement
+    ) -> (processor: Expression?, ports: [Expression], body: Statement) {
+        var processor = initialProcessor
+        var ports = initialPorts
         var effectiveBody = body
-
-        // Peel any combination of (@processor) and Port prefixes. This lets the parser
-        // preserve forms such as `(@3 Port ch) statement` without losing either modifier.
         while true {
             switch effectiveBody {
             case .allocate(let proc, let spawn, _):
@@ -702,23 +1224,41 @@ struct StatementCompiler {
                 ports.append(contentsOf: list)
                 effectiveBody = inner
             default:
-                break
+                return (processor, ports, effectiveBody)
             }
-            switch effectiveBody {
-            case .allocate, .port:
-                continue
-            default:
-                break
-            }
-            break
+        }
+    }
+
+    private mutating func compileSpawn(header: ForallHeader, body: Statement, line: SourceLocation,
+                                       scope blockScope: Scope) throws {
+        let peeled = peelSpawnModifiers(initialProcessor: nil, initialPorts: [], body: body)
+        let processor = peeled.processor
+        let ports = peeled.ports
+        let effectiveBody = peeled.body
+
+        let (_, loopType) = try loader.resolveOrdinalLoopVariable(header.indexVariable, at: line, scope: blockScope)
+        try loader.validateLoopBounds(header.initial, header.final, expectedType: loopType, at: line, scope: blockScope)
+        if let grouping = header.grouping {
+            try loader.validateIntegerExpression(grouping,
+                message: "The expression following the keyword \"GROUPING\" must evaluate to an integer.",
+                scope: blockScope)
         }
 
         let indexSlot = slotCount
         slotCount += 1
         let bodyScope = Scope(
-            table: [header.indexVariable.lowercased(): .loopIndex(indexSlot, .integer)],
+            table: [header.indexVariable.lowercased(): .loopIndex(indexSlot, loopType)],
             parent: blockScope
         )
+
+        if let processor {
+            try loader.validateIntegerExpression(processor,
+                message: "Processor allocation (@) requires an INTEGER expression.",
+                scope: bodyScope)
+        }
+        for port in ports {
+            try loader.validatePortExpression(port, scope: bodyScope)
+        }
 
         // Reserve the FORALL op, then put a parent-only jump before the inline child body.
         // The spawned process starts at `bodyStart`; the parent advances into the jump.
@@ -735,6 +1275,7 @@ struct StatementCompiler {
 
         code[spawnIndex] = .forall(ForallOp(
             indexVariable: header.indexVariable,
+            indexType: loopType,
             initial: header.initial,
             final: header.final,
             grouping: header.grouping,
@@ -748,19 +1289,68 @@ struct StatementCompiler {
     }
 
     private mutating func compileFork(_ spawn: ProcessSpawn, processor: Expression?,
-                                      line: SourceLocation, scope blockScope: Scope) throws {
+                                      line: SourceLocation, scope blockScope: Scope,
+                                      tracksForJoin: Bool) throws {
+        let peeled = peelSpawnModifiers(
+            initialProcessor: processor ?? spawn.processor,
+            initialPorts: spawn.ports,
+            body: spawn.body
+        )
+        let resolvedProcessor = peeled.processor
+        let resolvedPorts = peeled.ports
+        let effectiveBody = peeled.body
+
+        if let resolvedProcessor {
+            try loader.validateIntegerExpression(resolvedProcessor,
+                message: "Processor allocation (@) requires an INTEGER expression.",
+                scope: blockScope)
+        }
+        for port in resolvedPorts {
+            try loader.validatePortExpression(port, scope: blockScope)
+        }
+
+        if case .procedureCall(let callee, let callLocation) = effectiveBody {
+            guard case .call(let name, let args, _) = callee else {
+                throw MPWinError.semantic(Diagnostic(.error,
+                    "Only a procedure call may appear as a standalone statement.", callLocation))
+            }
+            let _ = try loader.validateRoutineCall(name, arguments: args, location: callLocation,
+                                                   scope: blockScope, expressionUse: false)
+            guard let index = loader.routineIndex(named: name) else {
+                throw MPWinError.semantic(Diagnostic(.error, "Undefined routine '\(name)'.", callLocation))
+            }
+            emit(.fork(ForkOp(
+                processor: resolvedProcessor,
+                ports: resolvedPorts,
+                bodyScope: blockScope,
+                bodyStart: 0,
+                bodyEnd: 0,
+                callIndex: index,
+                callArguments: args,
+                callName: name,
+                sourceLine: line.line,
+                tracksForJoin: tracksForJoin
+            )), line)
+            return
+        }
+
         let spawnIndex = reserve(line)
         let skipBody = emit(.jump(0), line)
         let bodyStart = code.count
-        try compile(spawn.body, scope: blockScope)
+        try compile(effectiveBody, scope: blockScope)
         emit(.spawnEnd, line)
         patchJump(skipBody, to: code.count)
         code[spawnIndex] = .fork(ForkOp(
-            processor: processor,
-            ports: spawn.ports,
+            processor: resolvedProcessor,
+            ports: resolvedPorts,
             bodyScope: blockScope,
             bodyStart: bodyStart,
-            bodyEnd: code.count - 1
+            bodyEnd: code.count - 1,
+            callIndex: nil,
+            callArguments: [],
+            callName: nil,
+            sourceLine: line.line,
+            tracksForJoin: tracksForJoin
         ))
     }
 }

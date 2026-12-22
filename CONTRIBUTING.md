@@ -28,7 +28,11 @@ Changes to the native interface should also be tested on macOS in Xcode. Include
 
 ## Code and documentation style
 
+- Keep the macOS interface organized by responsibility: `ContentViews.swift` for the primary workspace, `ExecutionViews.swift` for output/process/activity views, `AuxiliaryViews.swift` for dialogs and reusable controls, and `SettingsView.swift` for preferences.
+- Keep simulator semantics in `MPWinCore`; avoid implementing debugger values or scheduler behavior as UI-only placeholders.
+- Add regression tests for any new watch-expression, stepping, or breakpoint behavior.
 - Prefer small, named functions and clear diagnostics.
 - Preserve existing MPWin semantics unless a deliberate compatibility correction is documented and tested.
 - Keep documentation factual and specific; avoid claims that cannot be reproduced.
 - Do not commit credentials, signing identities, local build products, or personal files.
+- Do not add generated concept art or the app icon as a substitute for real application screenshots. Use `docs/SCREENSHOT_GUIDE.md` for genuine macOS captures.

@@ -16,7 +16,8 @@ extension Machine {
         case .integerLiteral: return .integer
         case .realLiteral: return .real
         case .booleanLiteral: return .boolean
-        case .stringLiteral: return .character
+        case .stringLiteral(let text, _):
+            return text.count == 1 ? .character : .array(element: .character, lower: [1], upper: [max(1, text.count)])
         case .nilLiteral: return .pointer(.integer)
 
         case .identifier(let name, _):
@@ -28,7 +29,9 @@ extension Machine {
             return type(of: binding)
 
         case .index(let base, let subscripts, _):
-            return staticType(of: base, process).droppingDimensions(subscripts.count)
+            let baseType = staticType(of: base, process)
+            if case .pointer(let pointee) = baseType { return pointee }
+            return baseType.droppingDimensions(subscripts.count)
 
         case .fieldAccess(let base, let name, _):
             return staticType(of: base, process).field(named: name)?.type ?? .integer
@@ -83,8 +86,8 @@ extension Machine {
         case .global(_, let type), .constant(_, let type), .localSlot(_, let type),
              .varParam(_, let type), .functionResult(_, let type), .loopIndex(_, let type):
             return type
-        case .typeAlias:
-            return .integer
+        case .typeAlias(let alias):
+            return alias
         }
     }
 
@@ -118,7 +121,7 @@ extension Machine {
             let baseType = staticType(of: base, process)
             guard case .array = baseType else {
                 // `p^[i]`: index through a pointer.
-                if case .pointer = baseType {
+                if case .pointer(let pointee) = baseType {
                     guard let first = subscripts.first else {
                         throw MPWinError.semantic(Diagnostic(.error,
                             "An index expression requires at least one subscript.", location))
@@ -128,7 +131,8 @@ extension Machine {
                         throw MPWinError.runtime(Diagnostic(.error,
                             "Pointer index is outside the supported memory safety limit.", location))
                     }
-                    let (displacement, overflow) = index.multipliedReportingOverflow(by: baseType.footprint)
+                    let stride = max(1, pointee.footprint)
+                    let (displacement, overflow) = index.multipliedReportingOverflow(by: stride)
                     guard !overflow else {
                         throw MPWinError.runtime(Diagnostic(.error,
                             "Pointer index arithmetic overflowed.", location))
@@ -304,79 +308,79 @@ extension Machine {
     }
 
     
-func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
-    switch type {
-    case .channelOf(_):
-        // Every channel location must have its own buffer.
-        if case .channel(_) = value {
+    func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
+        switch type {
+        case .channelOf(_):
+            // Every channel location must have its own buffer.
+            if case .channel(_) = value {
+                rawStore(ref: ref, value: value)
+            } else {
+                rawStore(ref: ref, value: type.defaultValue)
+            }
+            return
+
+        case .array(let element, let lower, let upper):
+            let count = zip(lower, upper).reduce(1) {
+                $0 * max(0, $1.1 - $1.0 + 1)
+            }
+            let stride = max(1, element.footprint)
+
+            // Arrays default to .void, so initialise every element
+            // even when no explicit array value was supplied.
+            let values: [Value]
+            if case .array(let initialValues) = value {
+                values = initialValues
+            } else {
+                values = []
+            }
+
+            for index in 0..<count {
+                let elementValue: Value =
+                    index < values.count
+                    ? values[index]
+                    : element.defaultValue
+
+                storeGlobal(
+                    MemoryRef(
+                        segment: .shared,
+                        address: ref.address + index * stride
+                    ),
+                    type: element,
+                    value: elementValue
+                )
+            }
+            return
+
+        case .record(let fields):
+            // Records also default to .void, so initialise their fields.
+            let values: [Value]
+            if case .record(let initialValues) = value {
+                values = initialValues
+            } else {
+                values = []
+            }
+
+            for (index, field) in fields.enumerated() {
+                let fieldValue: Value =
+                    index < values.count
+                    ? values[index]
+                    : field.type.defaultValue
+
+                storeGlobal(
+                    MemoryRef(
+                        segment: .shared,
+                        address: ref.address + field.offset
+                    ),
+                    type: field.type,
+                    value: fieldValue
+                )
+            }
+            return
+
+        default:
             rawStore(ref: ref, value: value)
-        } else {
-            rawStore(ref: ref, value: type.defaultValue)
         }
-        return
-
-    case .array(let element, let lower, let upper):
-        let count = zip(lower, upper).reduce(1) {
-            $0 * max(0, $1.1 - $1.0 + 1)
-        }
-        let stride = max(1, element.footprint)
-
-        // Arrays default to .void, so initialise every element
-        // even when no explicit array value was supplied.
-        let values: [Value]
-        if case .array(let initialValues) = value {
-            values = initialValues
-        } else {
-            values = []
-        }
-
-        for index in 0..<count {
-            let elementValue: Value =
-                index < values.count
-                ? values[index]
-                : element.defaultValue
-
-            storeGlobal(
-                MemoryRef(
-                    segment: .shared,
-                    address: ref.address + index * stride
-                ),
-                type: element,
-                value: elementValue
-            )
-        }
-        return
-
-    case .record(let fields):
-        // Records also default to .void, so initialise their fields.
-        let values: [Value]
-        if case .record(let initialValues) = value {
-            values = initialValues
-        } else {
-            values = []
-        }
-
-        for (index, field) in fields.enumerated() {
-            let fieldValue: Value =
-                index < values.count
-                ? values[index]
-                : field.type.defaultValue
-
-            storeGlobal(
-                MemoryRef(
-                    segment: .shared,
-                    address: ref.address + field.offset
-                ),
-                type: field.type,
-                value: fieldValue
-            )
-        }
-        return
-
-    default:
-        rawStore(ref: ref, value: value)
     }
-}
 
 
     /// Assignment: `target := value`, including whole array/record copies and channel sends.
@@ -393,7 +397,7 @@ func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
                 throw MPWinError.runtime(Diagnostic(.error,
                     "Attempt to write to a channel that is not initialised", target.location))
             }
-            sendChannel(buffer, value: value, ref: ref, target: target)
+            try sendChannel(buffer, value: value, ref: ref, target: target, process: process)
             return
         }
         let coerced = try coerce(value, to: type, at: target.location)
@@ -474,6 +478,17 @@ func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
     /// a packet taken by a statement that later blocks is recorded, so the retried statement
     /// gets the same packet instead of consuming another one.
     func readChannel(_ buffer: ChannelBuffer, ref: MemoryRef, process: Process) throws -> Value {
+        if let receiver = buffer.receiverProcess {
+            guard receiver == process.id else {
+                throw MPWinError.runtime(Diagnostic(.error,
+                    "CHANNEL READ BY UNASSIGNED PROCESS (receiver is P\(receiver)).",
+                    SourceLocation(line: 0, column: 0)))
+            }
+        } else {
+            // A channel without an explicit Port is claimed by its first reader.
+            buffer.receiverProcess = process.id
+        }
+
         let frame = process.frames.count - 1
         let cursor = process.frames[frame].callCursor
         if cursor < process.frames[frame].callResults.count,
@@ -485,7 +500,13 @@ func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
             process.waitingOn = buffer
             throw Suspend.block(.channelRead(ref), readyAt: nil)
         }
+        let availableAt = buffer.deliveryTimes.first ?? time
+        guard availableAt <= time else {
+            process.waitingOn = buffer
+            throw Suspend.block(.channelRead(ref), readyAt: availableAt)
+        }
         let value = buffer.queue.removeFirst()
+        if !buffer.deliveryTimes.isEmpty { buffer.deliveryTimes.removeFirst() }
         chargeChannelOperation()
         let recorded = Frame.CallResult(value: value, next: cursor + 1)
         if cursor < process.frames[frame].callResults.count {
@@ -497,31 +518,55 @@ func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
         return value
     }
 
-    /// Puts one packet on a channel and wakes a reader waiting for it.
+    /// Sends one value into the bounded channel queue. The implementation interprets
+    /// the documented packet-size setting as queue capacity; overflow is diagnosed.
     func sendChannel(_ buffer: ChannelBuffer, value: Value, ref: MemoryRef,
-                     target: Expression) {
-        buffer.queue.append(value)
+                     target: Expression, process: Process) throws {
+        guard buffer.queue.count < buffer.capacity else {
+            throw MPWinError.runtime(Diagnostic(.error, "CHANNEL BUFFER OVERFLOW", target.location))
+        }
         chargeChannelOperation()
+        let senderProcessor = process.processor
+        let receiverID = buffer.receiverProcess ?? process.id
+        let receiverProcessor = receiverID >= 0 && receiverID < processes.count
+            ? processes[receiverID].processor : senderProcessor
+        let topology = program.architecture.topology
+        let hops = topology.isSharedMemory ? 0 : topology.hopDistance(
+            parameter: program.architecture.parameter,
+            from: senderProcessor,
+            to: receiverProcessor)
+        let (delay, delayOverflow) = max(0, hops).multipliedReportingOverflow(by: timing.linkDelay)
+        guard !delayOverflow else {
+            throw MPWinError.runtime(Diagnostic(.error, "COMMUNICATION DELAY OVERFLOW", target.location))
+        }
+        let (deliveryAt, timeOverflow) = time.addingReportingOverflow(delay)
+        guard !timeOverflow else {
+            throw MPWinError.runtime(Diagnostic(.error, "COMMUNICATION DELAY OVERFLOW", target.location))
+        }
+        buffer.queue.append(value)
+        buffer.deliveryTimes.append(deliveryAt)
         wakeReaders(of: buffer)
         _ = ref
-        _ = target
     }
 
     private func wakeReaders(of buffer: ChannelBuffer) {
+        let availableAt = buffer.deliveryTimes.first ?? time
         for other in processes where other.state == .blocked && !other.terminated {
             if case .channelRead = other.blockReason, other.waitingOn === buffer {
-                makeRunnable(other)
+                if availableAt > time {
+                    other.state = .delayed
+                    other.readyAt = availableAt
+                } else {
+                    makeRunnable(other)
+                }
             }
         }
     }
 
     private func chargeChannelOperation() {
         charge(timing.channelOperation)
-        if !program.architecture.topology.isSharedMemory {
-            // A packet also crosses the communication link.
-            charge(timing.linkDelay)
-        }
     }
+
 
     // MARK: - Evaluation
 
@@ -595,11 +640,6 @@ func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
 
         case .call(let name, let arguments, let location):
             return try evaluateCall(name, arguments, location, process)
-
-        case .identifier(let name, let location):
-            if case .constant(let value, _)? = process.frame.scope.lookup(name) { return value }
-            throw MPWinError.semantic(Diagnostic(.error, "Error in Variable Name", location))
-
 
         default:
             throw MPWinError.semantic(Diagnostic(.error, "Error in the indicated expression.",
@@ -694,11 +734,15 @@ func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
                 continue
             }
             let op = routine.code[frame.op]
+            let line = frame.op < routine.lines.count ? routine.lines[frame.op] : 0
+            let activityStart = processorClocks[min(max(process.processor, 0), processorClocks.count - 1)]
             do {
                 let frameIndex = beginStatement(process)
-                try step(process, op, line: 0)
+                try step(process, op, line: line)
                 endStatement(process, frameIndex)
+                recordInlineExecution(process, op: op, line: line, startTime: activityStart)
             } catch let suspend as Suspend {
+                recordInlineActivity(process, op: op, line: line, startTime: activityStart)
                 // The function's frames stay on the stack: on resume the process finishes
                 // the function, records its result in the caller's frame and retries the
                 // caller's statement, which then replays that result (see `evaluateCall`).
@@ -738,9 +782,10 @@ func storeGlobal(_ ref: MemoryRef, type: TypeInfo, value: Value) {
             // %MYID denotes the simulator process identifier.
             return .integer(process.id)
         case .clock:
-            return .real(Double(time))
+            let processor = min(max(process.processor, 0), processorClocks.count - 1)
+            return .real(Double(processorClocks[processor]))
         case .seqtime:
-            return .integer(process.sequentialTime)
+            return .integer(metrics.sequentialTime)
 
         case .abs:
             switch try argument(0) {

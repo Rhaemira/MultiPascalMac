@@ -11,6 +11,8 @@ public enum ProcessState: String, Sendable, CaseIterable {
     case preempted
     /// Waiting on a channel read, a `Lock`, a `Duration`, a `Join` or a child process.
     case blocked
+    /// Waiting for a packet or timed event that is already in transit.
+    case delayed
     case terminated
 
     /// The status text the original shows in its process table.
@@ -20,6 +22,7 @@ public enum ProcessState: String, Sendable, CaseIterable {
         case .running: return "Running"
         case .preempted: return "Preempted"
         case .blocked: return "Blocked"
+        case .delayed: return "Delayed"
         case .terminated: return "Terminated"
         }
     }
@@ -102,6 +105,33 @@ public enum RunOutcome: Sendable, Equatable {
         if case .timeLimitExceeded = self { return true }
         return false
     }
+
+    /// Whether the existing machine is paused at a resumable debugger position.
+    /// Cancellation is intentionally excluded: the UI may offer a fresh run, but
+    /// the cancelled machine itself cannot continue.
+    public var canResumeExecution: Bool {
+        switch self {
+        case .breakpoint, .stepLimitReached:
+            return true
+        case .completed, .timeLimitExceeded, .deadlock, .cancelled, .runtimeError:
+            return false
+        }
+    }
+}
+
+/// Identifies the exact instruction that requested more numeric input. When the UI
+/// replays a deterministic run with additional input, breakpoints are temporarily
+/// ignored until this instruction is reached again.
+public struct InputReplayCheckpoint: Sendable, Equatable {
+    public let processID: Int
+    public let routineIndex: Int
+    public let instructionIndex: Int
+
+    public init(processID: Int, routineIndex: Int, instructionIndex: Int) {
+        self.processID = processID
+        self.routineIndex = routineIndex
+        self.instructionIndex = instructionIndex
+    }
 }
 
 /// Thrown when the current statement cannot make progress in the current time slice.
@@ -170,11 +200,15 @@ struct ForallContinuation {
     var nextIndex: Int
     let lastIndex: Int
     let indexSlot: Int
+    let indexType: TypeInfo
     let bodyStart: Int
 }
 
 final class Process {
     let id: Int
+    let parentID: Int?
+    var routineLabel: String
+    var lastLine: Int = 0
     var state: ProcessState = .ready
     var processor = 0
     var frames: [Frame]
@@ -182,6 +216,7 @@ final class Process {
     var resumePending = false
     /// The `Duration` wake time carried across a suspend/resume cycle.
     var pendingWakeAt: Int?
+    var durationStartClock: Int?
     /// The spinlock this process currently holds, if any.
     var heldLock: MemoryRef?
     /// The channel this process is trying to read, while blocked.
@@ -194,6 +229,9 @@ final class Process {
     var sequential = false
     /// Children spawned by this process, in creation order.
     var children: [Int] = []
+    /// Child IDs created by `FORK` that have not yet been consumed by `JOIN`.
+    /// Each `JOIN` consumes one termination; extra `JOIN`s block indefinitely (deadlock).
+    var unjoinedForkChildren: [Int] = []
     var executedStatements = 0
     var createdAt = 0
     var sequentialTime = 0
@@ -201,10 +239,15 @@ final class Process {
     var forallContinuation: ForallContinuation?
     /// Child process IDs belonging to the currently executing FORALL, when its parent is blocked.
     var waitingForForallChildren: [Int]?
-    var skipBreakpointOnce = false
+    /// Source line of the breakpoint currently being resumed. A single Pascal
+    /// statement can lower to several VM instructions with the same source line;
+    /// suppress the rest of that generated statement instead of re-hitting it.
+    var breakpointResumeLine: Int?
 
-    init(id: Int, frame: Frame, processor: Int, slice: Int) {
+    init(id: Int, parentID: Int? = nil, routineLabel: String = "Main", frame: Frame, processor: Int, slice: Int) {
         self.id = id
+        self.parentID = parentID
+        self.routineLabel = routineLabel
         self.frames = [frame]
         self.processor = processor
         self.slice = slice
@@ -222,6 +265,12 @@ final class Process {
 
 /// The parallel simulator. Execution uses a deterministic single-threaded event loop,
 /// while per-processor work accounting is used to derive parallel elapsed time.
+///
+/// Threading contract: a `Machine` is mutable and is not internally synchronized. A caller
+/// must give it exclusive access for the entire duration of `start`, `run`, `step`, or
+/// `stepOver`; read-only snapshots may be inspected only after that operation has returned.
+/// The app transfers the machine to one detached task for execution, then returns it to the
+/// main actor only after the task has completed. `@unchecked Sendable` relies on this contract.
 public final class Machine: @unchecked Sendable {
     /// Keeps adversarial FORALL/FORK programs from exhausting host memory.
     /// This is a simulator safety ceiling, not a language-level processor limit.
@@ -246,9 +295,30 @@ public final class Machine: @unchecked Sendable {
     /// so wall time is governed by the busiest processor rather than the sum of
     /// all processors' work.
     public private(set) var processorBusyTime: [Int]
+    /// Per-processor virtual clocks. Unlike processorBusyTime, these include explicit
+    /// delayed intervals such as DURATION, and CLOCK reads the calling processor's clock.
+    public private(set) var processorClocks: [Int]
     private var activeProcessor: Int?
+    /// A process remains selected across debugger Step commands until its timeslice ends
+    /// or it blocks/terminates. This makes repeated Step equivalent to pausing Run.
+    private var currentProcessID: Int?
     /// Source lines at which execution stopped for the debugger.
     public private(set) var stoppedAtLine: Int?
+    /// Process and processor responsible for the most recent debugger pause/step.
+    public private(set) var stoppedAtProcessID: Int?
+    public private(set) var stoppedAtProcessor: Int?
+    private var stepOverTargetProcessID: Int?
+    private var stepOverTargetFrameDepth: Int?
+    private var stepOverReturnedToFrame = false
+    /// Set when a READ failed only because the input ran out. A front end can then ask the
+    /// user for more input and run the (deterministic) program again with it appended.
+    public private(set) var starvedForInput = false
+    /// The process/instruction that exhausted input, used to make deterministic replay
+    /// skip breakpoints already passed before the input request.
+    public private(set) var inputStarvationCheckpoint: InputReplayCheckpoint?
+    /// Set by the front end on a fresh replay. Breakpoints are ignored until this exact
+    /// instruction is reached, then normal breakpoint handling resumes.
+    public var breakpointReplayCheckpoint: InputReplayCheckpoint?
     public var breakpoints: Set<Int> = []
     /// Collects the profile the original's `PROFILE` command produces.
     public var collectProfile = false
@@ -279,7 +349,9 @@ public final class Machine: @unchecked Sendable {
         self.cancellation = cancellation
         self.processorLoad = [Int](repeating: 0, count: processorCount)
         self.processorBusyTime = [Int](repeating: 0, count: processorCount)
+        self.processorClocks = [Int](repeating: 0, count: processorCount)
         self.activeProcessor = nil
+        self.currentProcessID = nil
         self.random = SplitMix64(seed: options.seed)
         var lines = (options.input ?? "")
             // "\r\n" is a single Character in Swift, so it must be matched explicitly.
@@ -298,13 +370,14 @@ public final class Machine: @unchecked Sendable {
         var frame = Frame(routine: program.mainRoutine, op: 0, scope: main.scope,
                           slots: [Value?](repeating: nil, count: max(1, main.localCount)))
         initializeFrame(&frame, using: main.scope)
-        let process = Process(id: nextProcessID, frame: frame, processor: 0,
+        let process = Process(id: nextProcessID, parentID: nil, routineLabel: main.name,
+                              frame: frame, processor: 0,
                               slice: timing.contextSwitchLimit)
         nextProcessID += 1
         processes.append(process)
         for (_, binding) in program.globalScope.table {
             if case .global(let ref, let type) = binding {
-                storeGlobal(ref, type: type, value: type.defaultValue)
+                storeGlobal(ref, type: type, value: defaultValue(for: type))
             }
         }
         runQueue.append(process.id)
@@ -335,21 +408,28 @@ public final class Machine: @unchecked Sendable {
             if let limit = options.timeLimit, time >= limit {
                 return .timeLimitExceeded
             }
-            guard let pid = dequeueRunnable() else {
+            let continuingStepSelection = currentProcessID != nil
+            guard let pid = currentProcessID ?? dequeueRunnable() else {
                 return finish()
             }
+            currentProcessID = pid
             let process = processes[pid]
             process.state = .running
+            stoppedAtProcessID = process.id
+            stoppedAtProcessor = process.processor
             activeProcessor = process.processor
             let processor = activityProcessorIndex(for: process)
-            let switchStart = processorBusyTime[processor]
-            charge(contextSwitchCost)
-            recordActivity(process: process, processor: processor, line: 0,
-                           label: "Context switch", kind: .contextSwitch,
-                           startTime: switchStart, endTime: processorBusyTime[processor])
-            metrics.switches += 1
+            if !continuingStepSelection {
+                let switchStart = processorClocks[processor]
+                charge(contextSwitchCost)
+                recordActivity(process: process, processor: processor, line: 0,
+                               label: "Context switch", kind: .contextSwitch,
+                               startTime: switchStart, endTime: processorClocks[processor])
+                metrics.switches += 1
+            }
             let outcome = execute(process, budget: sliceBudget(for: process))
             activeProcessor = nil
+            if process.state != .running { currentProcessID = nil }
             steps += outcome.executed
             updateParallelTimeMetric()
             if let message = outcome.error {
@@ -367,34 +447,57 @@ public final class Machine: @unchecked Sendable {
         }
     }
 
-    /// Executes at most `maxSteps` statements, for single-stepping in the debugger.
+    /// Executes at most `maxSteps` source-level operations. A selected process remains
+    /// current between Step invocations, so context switches and slice boundaries are
+    /// identical to Run rather than being charged once per click.
     public func step(maxSteps: Int = 1) -> RunOutcome {
         var executed = 0
         while executed < maxSteps {
             if isCancelled {
                 metrics.processCount = processes.count
-                metrics.parallelTime = time
+                metrics.parallelTime = processorClocks.max() ?? 0
                 return .cancelled
             }
-            // A breakpoint is consumed by the execute loop; clearing it here lets
-            // the skipped statement execute when Step/Continue is invoked again.
             stoppedAtLine = nil
-            guard let pid = dequeueRunnable() else {
+            let isContinuing = currentProcessID != nil
+            guard let pid = currentProcessID ?? dequeueRunnable() else {
                 return finish()
             }
+            currentProcessID = pid
             let process = processes[pid]
             process.state = .running
+            stoppedAtProcessID = process.id
+            stoppedAtProcessor = process.processor
             activeProcessor = process.processor
             let processor = activityProcessorIndex(for: process)
-            let switchStart = processorBusyTime[processor]
-            charge(contextSwitchCost)
-            recordActivity(process: process, processor: processor, line: 0,
-                           label: "Context switch", kind: .contextSwitch,
-                           startTime: switchStart, endTime: processorBusyTime[processor])
-            metrics.switches += 1
-            let remaining = maxSteps - executed
-            let outcome = execute(process, budget: min(sliceBudget(for: process), remaining))
+            if !isContinuing {
+                let switchStart = processorClocks[processor]
+                charge(contextSwitchCost)
+                recordActivity(process: process, processor: processor, line: 0,
+                               label: "Context switch", kind: .contextSwitch,
+                               startTime: switchStart, endTime: processorClocks[processor])
+                metrics.switches += 1
+            }
+            let outcome = execute(process, budget: 1, requeueAtBudget: false)
             activeProcessor = nil
+
+            if process.state != .running { currentProcessID = nil }
+            if stepOverReturnedToFrame {
+                stoppedAtProcessID = stepOverTargetProcessID
+                if let target = stepOverTargetProcessID, target < processes.count {
+                    let selected = processes[target]
+                    stoppedAtProcessor = selected.processor
+                    if let frame = selected.frames.last {
+                        let routine = program.routines[frame.routine]
+                        let line = frame.op < routine.lines.count ? routine.lines[frame.op] : 0
+                        stoppedAtLine = line > 0 ? line : nil
+                    } else {
+                        stoppedAtLine = nil
+                    }
+                }
+                updateParallelTimeMetric()
+                return .stepLimitReached
+            }
             executed += outcome.executed
             updateParallelTimeMetric()
             if let message = outcome.error {
@@ -410,6 +513,68 @@ public final class Machine: @unchecked Sendable {
                 return .cancelled
             }
         }
+        return .stepLimitReached
+    }
+
+    /// Runs the selected process through the current source statement, including
+    /// any routine calls made by that statement. Other ready processes are scheduled
+    /// normally while the selected process is inside a FORALL/JOIN.
+    public func stepOver(processID requestedProcessID: Int? = nil,
+                         maximumInstructions: Int = 20_000) -> RunOutcome {
+        let targetID = requestedProcessID ?? stoppedAtProcessID
+            ?? processes.first(where: { !$0.terminated })?.id
+        guard let targetID, targetID >= 0, targetID < processes.count else {
+            return .stepLimitReached
+        }
+        let target = processes[targetID]
+        guard let initialFrame = target.frames.last else { return .stepLimitReached }
+        let initialDepth = target.frames.count
+        let initialRoutine = initialFrame.routine
+        let initialLine = initialFrame.op < program.routines[initialRoutine].lines.count
+            ? program.routines[initialRoutine].lines[initialFrame.op] : 0
+
+        stepOverTargetProcessID = targetID
+        stepOverTargetFrameDepth = initialDepth
+        stepOverReturnedToFrame = false
+        defer {
+            stepOverTargetProcessID = nil
+            stepOverTargetFrameDepth = nil
+            stepOverReturnedToFrame = false
+        }
+
+        for _ in 0..<max(1, maximumInstructions) {
+            let outcome = step(maxSteps: 1)
+            if stepOverReturnedToFrame {
+                stoppedAtProcessID = targetID
+                stoppedAtProcessor = processes[targetID].processor
+                return .stepLimitReached
+            }
+            switch outcome {
+            case .breakpoint, .completed, .timeLimitExceeded, .deadlock, .cancelled, .runtimeError:
+                return outcome
+            case .stepLimitReached:
+                break
+            }
+
+            guard targetID < processes.count else { return .stepLimitReached }
+            let current = processes[targetID]
+            guard !current.terminated, let frame = current.frames.last else {
+                stoppedAtProcessID = targetID
+                return .stepLimitReached
+            }
+            let routine = program.routines[frame.routine]
+            let line = frame.op < routine.lines.count ? routine.lines[frame.op] : 0
+            let returnedFromCall = current.frames.count < initialDepth
+            let advancedPastStatement = current.frames.count <= initialDepth
+                && (frame.routine != initialRoutine || line != initialLine)
+            if returnedFromCall || advancedPastStatement {
+                stoppedAtProcessID = targetID
+                stoppedAtProcessor = current.processor
+                stoppedAtLine = line > 0 ? line : nil
+                return .stepLimitReached
+            }
+        }
+        stoppedAtProcessID = targetID
         return .stepLimitReached
     }
 
@@ -435,8 +600,16 @@ public final class Machine: @unchecked Sendable {
         advanceTimeToNextWakeup()
         guard !runQueue.isEmpty else { return nil }
         switch options.policy {
-        case .roundRobin, .shortestJobFirst:
+        case .roundRobin:
             return runQueue.removeFirst()
+        case .shortestJobFirst:
+            let bestOffset = runQueue.indices.min { lhs, rhs in
+                let left = estimatedRemainingWork(processes[runQueue[lhs]])
+                let right = estimatedRemainingWork(processes[runQueue[rhs]])
+                if left == right { return runQueue[lhs] < runQueue[rhs] }
+                return left < right
+            } ?? runQueue.startIndex
+            return runQueue.remove(at: bestOffset)
         case .random where runQueue.count > 1:
             let index = Int(random.next() % UInt64(runQueue.count))
             return runQueue.remove(at: index)
@@ -445,17 +618,58 @@ public final class Machine: @unchecked Sendable {
         }
     }
 
-    /// Moves the virtual clock forward to the earliest `Duration` expiry.
+    /// SJF uses a deterministic static estimate: the remaining emitted instruction
+    /// cost in the active frame, stopping at the spawned-body terminator. Loop bodies
+    /// count once; this intentionally estimates bytecode length, not runtime iterations.
+    private func estimatedRemainingWork(_ process: Process) -> Int {
+        guard let frame = process.frames.last else { return 0 }
+        let routine = program.routines[frame.routine]
+        guard frame.op < routine.code.count else { return 0 }
+        var estimate = 0
+        for index in frame.op..<routine.code.count {
+            let op = routine.code[index]
+            if case .spawnEnd = op { break }
+            estimate += 1 + max(0, timing.sequentialCost(of: op))
+        }
+        return max(1, estimate)
+    }
+
+    /// Moves the virtual clock forward to the earliest `Duration`/channel wakeup.
     private func advanceTimeToNextWakeup() {
         guard runQueue.isEmpty else { return }
         var earliest: Int?
         for process in processes where !process.terminated {
-            guard let readyAt = process.readyAt, readyAt > time else { continue }
+            guard let readyAt = process.readyAt else { continue }
             if earliest == nil || readyAt < earliest! { earliest = readyAt }
         }
         guard let earliest else { return }
-        time = earliest
-        for process in processes where !process.terminated && process.readyAt == earliest {
+        if earliest > time {
+            time = earliest
+            metrics.time = time
+        }
+        wakeDueTimedProcesses()
+    }
+
+    private func wakeDueTimedProcesses() {
+        for process in processes where !process.terminated {
+            guard let readyAt = process.readyAt, readyAt <= time else { continue }
+            let processor = activityProcessorIndex(for: process)
+            let start = process.durationStartClock ?? processorClocks[processor]
+            let wakeAt = max(readyAt, processorClocks[processor])
+            processorClocks[processor] = wakeAt
+            let delayLabel: String?
+            switch process.blockReason {
+            case .duration?: delayLabel = "Duration"
+            case .channelRead?: delayLabel = "Channel delivery"
+            default: delayLabel = nil
+            }
+            if let delayLabel, readyAt > start {
+                recordActivity(process: process, processor: processor, line: 0,
+                               label: delayLabel, kind: .delay,
+                               startTime: start, endTime: readyAt)
+            }
+            process.durationStartClock = nil
+            updateParallelTimeMetric()
             makeRunnable(process)
         }
     }
@@ -465,11 +679,21 @@ public final class Machine: @unchecked Sendable {
         updateParallelTimeMetric()
         let live = processes.filter { !$0.terminated }
         if live.isEmpty { return .completed }
+
+        let queued = Set(runQueue)
+        let unscheduled = live.filter { process in
+            (process.state == .ready || process.state == .preempted || process.state == .running)
+                && process.id != currentProcessID && !queued.contains(process.id)
+        }
+        if !unscheduled.isEmpty {
+            let ids = unscheduled.map { "P\($0.id)" }.joined(separator: ", ")
+            return .runtimeError("INTERNAL SCHEDULER ERROR: live process(es) not scheduled: \(ids)")
+        }
         if live.allSatisfy({ $0.state == .blocked }) {
             metrics.deadlocked = true
             return .deadlock
         }
-        return .completed
+        return .runtimeError("INTERNAL SCHEDULER ERROR: scheduler has live processes but no runnable or timed event.")
     }
 
     // MARK: Scheduling
@@ -485,7 +709,7 @@ public final class Machine: @unchecked Sendable {
     }
 
     private func block(_ process: Process, _ reason: BlockReason, readyAt: Int?) {
-        process.state = .blocked
+        process.state = readyAt.map { $0 > time } == true ? .delayed : .blocked
         process.blockReason = reason
         process.readyAt = readyAt
     }
@@ -498,17 +722,22 @@ public final class Machine: @unchecked Sendable {
         metrics.time = time
         if let processor = activeProcessor, processor >= 0, processor < processorBusyTime.count {
             processorBusyTime[processor] += delta
+            processorClocks[processor] += delta
         }
         updateParallelTimeMetric()
+        if delta > 0 {
+            wakeDueTimedProcesses()
+        }
     }
 
     private func updateParallelTimeMetric() {
-        metrics.parallelTime = processorBusyTime.max() ?? 0
+        metrics.parallelTime = processorClocks.max() ?? 0
     }
 
     // MARK: Interpreter
 
-    private func execute(_ process: Process, budget: Int) -> StepOutcome {
+    private func execute(_ process: Process, budget: Int,
+                         requeueAtBudget: Bool = true) -> StepOutcome {
         var outcome = StepOutcome()
         var steps = 0
         while steps < budget {
@@ -524,6 +753,13 @@ public final class Machine: @unchecked Sendable {
             guard frame.op < routine.code.count else {
                 do {
                     try leaveRoutine(process)
+                    if stepOverTargetProcessID == process.id,
+                       let targetDepth = stepOverTargetFrameDepth,
+                       process.frames.count <= targetDepth {
+                        stepOverReturnedToFrame = true
+                        if !process.terminated { makeRunnable(process) }
+                        return outcome
+                    }
                 } catch let suspend as Suspend {
                     process.resumePending = true
                     switch suspend {
@@ -546,18 +782,48 @@ public final class Machine: @unchecked Sendable {
             } else {
                 let op = routine.code[frame.op]
                 let line = frame.op < routine.lines.count ? routine.lines[frame.op] : 0
-                if process.skipBreakpointOnce {
-                    process.skipBreakpointOnce = false
-                } else if line > 0, breakpoints.contains(line) {
+                // A source statement may lower to multiple VM instructions (FOR
+                // loops are a common example). Once Continue/Step resumes a hit,
+                // suppress this source line until execution reaches another mapped
+                // line. This prevents an immediate duplicate stop on the next
+                // generated opcode while still allowing a loop breakpoint to fire
+                // again after control has left the line and later returns to it.
+                let resumingSameSourceLine: Bool
+                if let resumeLine = process.breakpointResumeLine {
+                    if line == 0 || line == resumeLine {
+                        resumingSameSourceLine = true
+                    } else {
+                        process.breakpointResumeLine = nil
+                        resumingSameSourceLine = false
+                    }
+                } else {
+                    resumingSameSourceLine = false
+                }
+
+                if resumingSameSourceLine {
+                    // Keep executing the remaining instructions for the paused line.
+                } else if let checkpoint = breakpointReplayCheckpoint {
+                    // Replays restart from the beginning. Suppress breakpoints on the
+                    // deterministic path back to the instruction that requested input;
+                    // otherwise an earlier breakpoint would trap every input submission.
+                    if checkpoint.processID == process.id,
+                       checkpoint.routineIndex == frame.routine,
+                       checkpoint.instructionIndex == frame.op {
+                        breakpointReplayCheckpoint = nil
+                    }
+                } else if line > 0, breakpoints.contains(line), isBreakpointInstruction(op) {
                     stoppedAtLine = line
-                    process.skipBreakpointOnce = true
+                    stoppedAtProcessID = process.id
+                    stoppedAtProcessor = process.processor
                     outcome.stoppedForBreakpoint = true
-                    // Keep the process runnable so Continue/Step can resume it.
+                    // Keep the process runnable and remember the source line so
+                    // resume skips all bytecode generated for this statement.
                     makeRunnable(process)
+                    process.breakpointResumeLine = line
                     return outcome
                 }
                 let activityProcessor = activityProcessorIndex(for: process)
-                let activityStart = processorBusyTime[activityProcessor]
+                let activityStart = processorClocks[activityProcessor]
                 do {
                     let frameIndex = beginStatement(process)
                     try step(process, op, line: line)
@@ -565,12 +831,12 @@ public final class Machine: @unchecked Sendable {
                     recordActivity(process: process, processor: activityProcessor, line: line,
                                    label: activityLabel(for: op), kind: .instruction,
                                    startTime: activityStart,
-                                   endTime: processorBusyTime[activityProcessor])
+                                   endTime: processorClocks[activityProcessor])
                 } catch let suspend as Suspend {
                     recordActivity(process: process, processor: activityProcessor, line: line,
                                    label: activityLabel(for: op), kind: .instruction,
                                    startTime: activityStart,
-                                   endTime: processorBusyTime[activityProcessor])
+                                   endTime: processorClocks[activityProcessor])
                     process.resumePending = true
                     switch suspend {
                     case .block(let reason, let readyAt): block(process, reason, readyAt: readyAt)
@@ -607,10 +873,30 @@ public final class Machine: @unchecked Sendable {
             }
         }
         if !process.sequential {
-            process.slice = max(0, process.slice - steps)
-            makeRunnable(process)
+            if requeueAtBudget {
+                makeRunnable(process)
+                if currentProcessID == process.id { currentProcessID = nil }
+            } else {
+                process.slice = max(0, process.slice - steps)
+                if process.slice == 0 {
+                    makeRunnable(process)
+                    if currentProcessID == process.id { currentProcessID = nil }
+                }
+            }
         }
         return outcome
+    }
+
+    /// Returns whether an instruction represents a source-level execution point
+    /// where a user breakpoint should stop. Some VM instructions retain the line
+    /// of the source construct for tracing, but are implementation bookkeeping.
+    /// In particular, `.spawnEnd` is emitted for each FORALL/FORK child and is
+    /// mapped to the spawn statement's line. Treating it as a breakpoint would
+    /// make Continue stop once for every child even though the source statement
+    /// itself was entered only once.
+    private func isBreakpointInstruction(_ op: Op) -> Bool {
+        if case .spawnEnd = op { return false }
+        return true
     }
 
     private func activityProcessorIndex(for process: Process) -> Int {
@@ -637,6 +923,35 @@ public final class Machine: @unchecked Sendable {
         nextActivityEventID += 1
     }
 
+    /// Records a completed instruction executed synchronously inside an expression
+    /// function. Keeping accounting here ensures the Machine remains the sole owner
+    /// of scheduler metrics and activity history.
+    func recordInlineExecution(_ process: Process, op: Op, line: Int, startTime: Int) {
+        let processor = activityProcessorIndex(for: process)
+        recordActivity(process: process, processor: processor, line: line,
+                       label: activityLabel(for: op), kind: .instruction,
+                       startTime: startTime, endTime: processorClocks[processor])
+        metrics.executedStatements += 1
+        if !process.sequential {
+            let cost = timing.sequentialCost(of: op)
+            metrics.sequentialTime += cost
+            process.sequentialTime += cost
+        }
+        process.executedStatements += 1
+        processorLoad[processor] += 1
+        stepCounter += 1
+        if collectProfile { sample(process, line: line) }
+    }
+
+    /// Records an inline instruction which suspended; it appears in the event trace
+    /// but is not counted as completed work until its retry succeeds.
+    func recordInlineActivity(_ process: Process, op: Op, line: Int, startTime: Int) {
+        let processor = activityProcessorIndex(for: process)
+        recordActivity(process: process, processor: processor, line: line,
+                       label: activityLabel(for: op), kind: .instruction,
+                       startTime: startTime, endTime: processorClocks[processor])
+    }
+
     private func activityLabel(for op: Op) -> String {
         switch op {
         case .noop: return "No-op"
@@ -647,7 +962,7 @@ public final class Machine: @unchecked Sendable {
         case .assign: return "Assignment"
         case .call(_, _, let name): return "Call \(name)"
         case .jump: return "Jump"
-        case .jumpIfFalse: return "Branch"
+        case .jumpIfFalse, .caseDispatch: return "Branch"
         case .forall: return "FORALL"
         case .fork: return "FORK"
         case .spawnEnd: return "Process end"
@@ -722,6 +1037,23 @@ public final class Machine: @unchecked Sendable {
                 process.frame.op = target
             }
 
+        case .caseDispatch(let subject, let arms, let defaultTarget):
+            let subjectValue = try evaluate(subject, process)
+            var destination = defaultTarget
+            for arm in arms {
+                let labelValue = try evaluate(arm.value, process)
+                let equal = try Operations.binary("=", subjectValue, labelValue, subject.location)
+                if equal.truthy {
+                    destination = arm.target
+                    break
+                }
+            }
+            guard let destination else {
+                throw MPWinError.runtime(Diagnostic(.error, "UNDEFINED CASE", subject.location))
+            }
+            charge(timing.conditional)
+            process.frame.op = destination
+
         case .assign(let target, let value):
             let result = try evaluate(value, process)
             try store(target, result, process)
@@ -754,6 +1086,10 @@ public final class Machine: @unchecked Sendable {
             advance(process)
 
         case .unlock(let target):
+            guard program.architecture.topology.isSharedMemory else {
+                throw MPWinError.runtime(Diagnostic(.error,
+                    "USE OF SPINLOCK IN MULTICOMPUTER", target.location))
+            }
             let ref = try address(of: target, process)
             storeLocal(process, ref, value: .boolean(false))
             process.heldLock = nil
@@ -836,13 +1172,16 @@ public final class Machine: @unchecked Sendable {
             advance(process)
             return
         }
-        let (wakeAt, overflow) = time.addingReportingOverflow(units)
+        let processor = activityProcessorIndex(for: process)
+        let start = max(time, processorClocks[processor])
+        let (wakeAt, overflow) = start.addingReportingOverflow(units)
         guard !overflow else {
             throw MPWinError.runtime(Diagnostic(.error,
                 "Simulated time overflowed the supported integer range.",
                 SourceLocation(line: 0, column: 0)))
         }
         process.pendingWakeAt = wakeAt
+        process.durationStartClock = start
         throw Suspend.block(.duration, readyAt: wakeAt)
     }
 
@@ -857,8 +1196,6 @@ public final class Machine: @unchecked Sendable {
         var varParams: [MemoryRef] = []
         var frame = Frame(routine: index, op: 0, scope: callee.scope, slots: slots,
                           varParams: varParams)
-        var valueCursor = 0
-        var varCursor = 0
         for (position, parameter) in callee.parameters.enumerated() {
             let argument = position < arguments.count ? arguments[position] : nil
             switch parameter.binding {
@@ -867,21 +1204,16 @@ public final class Machine: @unchecked Sendable {
                 let value = try argumentValue(argument, type: type, process: process)
                 storeValueInSlots(value, type: type, slots: &slots, at: slot)
                 charge(timing.parameter)
-                valueCursor += 1
             case .varParam(let index, _):
                 guard let argument else { continue }
                 let ref = try address(of: argument.value, process)
                 while varParams.count <= index { varParams.append(MemoryRef.sharedZero) }
                 varParams[index] = ref
                 charge(timing.parameter)
-                varCursor += 1
             default:
                 break
             }
         }
-        _ = valueCursor
-        _ = varCursor
-
         frame.slots = slots
         frame.varParams = varParams
         frame.returnAddress = returnAddress
@@ -1024,17 +1356,20 @@ public final class Machine: @unchecked Sendable {
                     SourceLocation(line: 0, column: 0)))
             }
             let groupLast = candidateLast
+            let label = groupFirst == groupLast
+                ? "FORALL \(op.indexVariable)=\(groupFirst)"
+                : "FORALL \(op.indexVariable)=\(groupFirst)..\(groupLast)"
             // The child must exist before evaluating @/Port expressions so they can
             // reference the FORALL index variable in the child's frame.
             let child = spawnChild(of: process, scope: op.bodyScope,
                                    routine: process.frame.routine, op: op.bodyStart,
-                                   homeProcessor: nil, ports: [])
-            setSlot(child, op.indexSlot, .integer(groupFirst))
+                                   homeProcessor: nil, ports: [], routineLabel: label)
+            setSlot(child, op.indexSlot, ordinalValue(groupFirst, type: op.indexType))
             if let processorExpression = op.processor {
                 let requested = try evaluate(processorExpression, child).asInteger ?? child.processor
                 child.processor = try validatedProcessor(requested)
             }
-            child.ports = try resolvePorts(op.ports, child)
+            child.ports = try resolvePorts(op.ports, evaluatorProcess: child, receiverID: child.id)
             // Those expressions ran outside any statement of the child; don't let the
             // child's first statement replay their results.
             endStatement(child, 0)
@@ -1043,6 +1378,7 @@ public final class Machine: @unchecked Sendable {
                     nextIndex: groupFirst + 1,
                     lastIndex: groupLast,
                     indexSlot: op.indexSlot,
+                    indexType: op.indexType,
                     bodyStart: op.bodyStart
                 )
             }
@@ -1056,7 +1392,32 @@ public final class Machine: @unchecked Sendable {
         throw Suspend.block(.forall(remaining: childIDs.count), readyAt: nil)
     }
 
+    private func ordinalValue(_ index: Int, type: TypeInfo) -> Value {
+        switch type {
+        case .character:
+            if let scalar = UnicodeScalar(index) {
+                return .character(Character(scalar))
+            }
+            return .character(" ")
+        case .boolean:
+            return .boolean(index != 0)
+        default:
+            return .integer(index)
+        }
+    }
+
     private func performFork(_ process: Process, _ op: ForkOp) throws {
+        if !op.tracksForJoin, let pending = process.waitingForForallChildren {
+            let alive = pending.reduce(into: 0) { count, id in
+                if id < processes.count && !processes[id].terminated { count += 1 }
+            }
+            if alive > 0 {
+                throw Suspend.block(.forall(remaining: alive), readyAt: nil)
+            }
+            process.waitingForForallChildren = nil
+            return
+        }
+
         guard processes.count < Self.maximumProcessCount else {
             throw MPWinError.runtime(Diagnostic(.error,
                 "Program exceeded the safety limit of \(Self.maximumProcessCount) simulated processes.",
@@ -1065,29 +1426,133 @@ public final class Machine: @unchecked Sendable {
         let requested = try op.processor.map {
             try validatedProcessor(try evaluate($0, process).asInteger ?? process.processor)
         }
-        let child = spawnChild(of: process, scope: op.bodyScope, routine: process.frame.routine,
-                               op: op.bodyStart, homeProcessor: requested, ports: [])
-        child.ports = try resolvePorts(op.ports, child)
-        endStatement(child, 0)
+
+        let child: Process
+        if let callIndex = op.callIndex {
+            // MPWin `FORK Proc(args)` evaluates arguments in the parent at fork time
+            // before spawning the child into `Proc`.
+            let callee = program.routines[callIndex]
+            var slots = [Value?](repeating: nil, count: max(1, callee.localCount))
+            var varParams: [MemoryRef] = []
+            for (position, parameter) in callee.parameters.enumerated() {
+                let argument = position < op.callArguments.count ? op.callArguments[position] : nil
+                switch parameter.binding {
+                case .localSlot(let slot, let type):
+                    guard let argument else { continue }
+                    let value = try argumentValue(argument, type: type, process: process)
+                    storeValueInSlots(value, type: type, slots: &slots, at: slot)
+                    charge(timing.parameter * max(1, type.footprint))
+                case .varParam(let index, _):
+                    guard let argument else { continue }
+                    let rawRef = try address(of: argument.value, process)
+                    let rebasedRef: MemoryRef
+                    if case .local(let parentFrame) = rawRef.segment {
+                        rebasedRef = MemoryRef(segment: .processLocal(process: process.id, frame: parentFrame),
+                                               address: rawRef.address)
+                    } else {
+                        rebasedRef = rawRef
+                    }
+                    while varParams.count <= index { varParams.append(MemoryRef.sharedZero) }
+                    varParams[index] = rebasedRef
+                    charge(timing.parameter)
+                default:
+                    break
+                }
+            }
+            var frame = Frame(routine: callIndex, op: 0, scope: callee.scope,
+                              slots: slots, varParams: varParams)
+            frame.returnAddress = nil
+            initializeFrame(&frame, using: callee.scope)
+            let id = nextProcessID
+            nextProcessID += 1
+            let processor = requested.map { min(max(0, $0), processorCount - 1) } ?? chooseProcessor()
+            child = Process(id: id, parentID: process.id, routineLabel: op.callName ?? callee.name,
+                            frame: frame, processor: processor, slice: timing.contextSwitchLimit)
+            child.createdAt = time
+            child.lastLine = callee.location.line
+            processes.append(child)
+            do {
+                child.ports = try resolvePorts(op.ports, evaluatorProcess: process, receiverID: child.id)
+            } catch {
+                processes.removeLast()
+                throw error
+            }
+            runQueue.append(child.id)
+            charge(timing.call)
+        } else {
+            let label = op.sourceLine > 0 ? "FORK line \(op.sourceLine)" : "FORK"
+            child = spawnChild(of: process, scope: op.bodyScope, routine: process.frame.routine,
+                               op: op.bodyStart, homeProcessor: requested, ports: [],
+                               routineLabel: label)
+            child.lastLine = op.sourceLine
+            do {
+                child.ports = try resolvePorts(op.ports, evaluatorProcess: process, receiverID: child.id)
+            } catch {
+                runQueue.removeAll { $0 == child.id }
+                processes.removeLast()
+                throw error
+            }
+            endStatement(child, 0)
+        }
         process.children.append(child.id)
+        if op.tracksForJoin {
+            process.unjoinedForkChildren.append(child.id)
+        } else {
+            process.waitingForForallChildren = [child.id]
+            throw Suspend.block(.forall(remaining: 1), readyAt: nil)
+        }
     }
 
-    private func resolvePorts(_ ports: [Expression], _ process: Process) throws -> [MemoryRef] {
+    private func resolvePorts(_ ports: [Expression], evaluatorProcess: Process,
+                              receiverID: Int) throws -> [MemoryRef] {
         var refs: [MemoryRef] = []
         for port in ports {
-            let ref = try address(of: port, process)
-            guard case .channel(let buffer) = try rawLoad(ref: ref, process: process) else { continue }
-            buffer.receiverProcess = process.id
-            buffer.receiverPortIndex = refs.count
-            refs.append(ref)
+            let rootRef = try address(of: port, evaluatorProcess)
+            let portType = staticType(of: port, evaluatorProcess)
+            var pairs: [(MemoryRef, ChannelBuffer)] = []
+            try collectChannels(at: rootRef, type: portType, process: evaluatorProcess, into: &pairs)
+            for (ref, buffer) in pairs {
+                if let existingReceiver = buffer.receiverProcess, existingReceiver != receiverID {
+                    throw MPWinError.runtime(Diagnostic(.error,
+                        "CHANNEL ALREADY HAS AN ASSIGNED RECEIVER.", port.location))
+                }
+                buffer.receiverProcess = receiverID
+                buffer.receiverPortIndex = refs.count
+                refs.append(ref)
+            }
         }
         if !refs.isEmpty { charge(timing.portSetup) }
         return refs
     }
 
+    private func collectChannels(at ref: MemoryRef, type: TypeInfo, process: Process,
+                                 into result: inout [(MemoryRef, ChannelBuffer)]) throws {
+        switch type {
+        case .channelOf:
+            if case .channel(let buffer) = try rawLoad(ref: ref, process: process) {
+                result.append((ref, buffer))
+            }
+        case .array(let element, let lower, let upper) where element.containsChannel:
+            let count = zip(lower, upper).reduce(1) { $0 * max(0, $1.1 - $1.0 + 1) }
+            let stride = max(1, element.footprint)
+            for idx in 0..<count {
+                let elemRef = MemoryRef(segment: ref.segment, address: ref.address + idx * stride)
+                try collectChannels(at: elemRef, type: element, process: process, into: &result)
+            }
+        case .record(let fields):
+            for field in fields where field.type.containsChannel {
+                let fieldRef = MemoryRef(segment: ref.segment, address: ref.address + field.offset)
+                try collectChannels(at: fieldRef, type: field.type, process: process, into: &result)
+            }
+        default:
+            break
+        }
+    }
+
     /// A child copies the parent's current locals, per the manual.
     private func spawnChild(of parent: Process, scope: Scope, routine: Int, op: Int,
-                            homeProcessor: Int?, ports: [MemoryRef]) -> Process {
+                            homeProcessor: Int?, ports: [MemoryRef],
+                            routineLabel: String = "Process") -> Process {
         // The child's only frame is a copy of the parent's innermost one, so references to
         // that frame are rebased to frame 0. References into the parent's callers keep
         // pointing at the parent's frames, so `var` parameters still reach the caller.
@@ -1108,7 +1573,8 @@ public final class Machine: @unchecked Sendable {
         nextProcessID += 1
         let processor = homeProcessor.map { min(max(0, $0), processorCount - 1) }
             ?? chooseProcessor()
-        let child = Process(id: id, frame: frame, processor: processor,
+        let child = Process(id: id, parentID: parent.id, routineLabel: routineLabel,
+                            frame: frame, processor: processor,
                             slice: timing.contextSwitchLimit)
         child.createdAt = time
         child.ports = ports
@@ -1130,24 +1596,37 @@ public final class Machine: @unchecked Sendable {
 
     private func chooseProcessor() -> Int {
         guard processorCount > 1 else { return 0 }
-        var occupied = Set<Int>()
+        var activeCounts = [Int](repeating: 0, count: processorCount)
         for process in processes where !process.terminated {
-            occupied.insert(process.processor)
+            let p = process.processor
+            if p >= 0 && p < processorCount { activeCounts[p] += 1 }
         }
-        for processor in 1..<processorCount where !occupied.contains(processor) {
+        for processor in 1..<processorCount where activeCounts[processor] == 0 {
             return processor
         }
-        let candidates = Array(1..<processorCount)
+        let candidates = Array(0..<processorCount)
         return candidates.min { lhs, rhs in
-            if processorBusyTime[lhs] == processorBusyTime[rhs] { return lhs < rhs }
-            return processorBusyTime[lhs] < processorBusyTime[rhs]
+            if processorBusyTime[lhs] != processorBusyTime[rhs] {
+                return processorBusyTime[lhs] < processorBusyTime[rhs]
+            }
+            if activeCounts[lhs] != activeCounts[rhs] {
+                return activeCounts[lhs] < activeCounts[rhs]
+            }
+            return lhs < rhs
         } ?? 0
     }
 
     private func performJoin(_ process: Process) throws {
-        let alive = liveChildren(of: process)
-        guard alive > 0 else { return }
-        throw Suspend.block(.join(remaining: alive), readyAt: nil)
+        // Multi-Pascal JOIN waits for ANY ONE unjoined FORK child to terminate and
+        // consumes one termination. If there are no unjoined FORK children, JOIN
+        // blocks permanently (deadlocks). FORALL children never feed JOIN.
+        if let terminatedIndex = process.unjoinedForkChildren.firstIndex(where: {
+            $0 < processes.count && processes[$0].terminated
+        }) {
+            process.unjoinedForkChildren.remove(at: terminatedIndex)
+            return
+        }
+        throw Suspend.block(.join(remaining: process.unjoinedForkChildren.count), readyAt: nil)
     }
 
     private func liveChildren(of process: Process) -> Int {
@@ -1160,7 +1639,8 @@ public final class Machine: @unchecked Sendable {
     /// iteration range; normal processes terminate only after their own children finish.
     private func performBodyEnd(_ process: Process) throws {
         if let continuation = process.forallContinuation {
-            setSlot(process, continuation.indexSlot, .integer(continuation.nextIndex))
+            setSlot(process, continuation.indexSlot,
+                    ordinalValue(continuation.nextIndex, type: continuation.indexType))
             if continuation.nextIndex < continuation.lastIndex {
                 var next = continuation
                 // Safe because the branch proves nextIndex < lastIndex.
@@ -1188,6 +1668,11 @@ public final class Machine: @unchecked Sendable {
             process.heldLock = nil
             wakeWaitersOn(held)
         }
+        if let frame = process.frames.last {
+            let routine = program.routines[frame.routine]
+            let line = frame.op < routine.lines.count ? routine.lines[frame.op] : 0
+            if line > 0 { process.lastLine = line }
+        }
         process.state = .terminated
         process.blockReason = nil
         process.waitingOn = nil
@@ -1195,7 +1680,11 @@ public final class Machine: @unchecked Sendable {
         // Anyone waiting on this process, or on a channel it can still feed, retries.
         for other in processes where !other.terminated && other.state == .blocked {
             switch other.blockReason {
-            case .join, .forall, .waitingForChildren:
+            case .join:
+                if other.id == process.parentID || other.unjoinedForkChildren.contains(process.id) {
+                    makeRunnable(other)
+                }
+            case .forall, .waitingForChildren:
                 makeRunnable(other)
             case .channelRead:
                 if let buffer = other.waitingOn, !buffer.queue.isEmpty { makeRunnable(other) }
@@ -1208,6 +1697,10 @@ public final class Machine: @unchecked Sendable {
     // MARK: Spinlocks
 
     private func performLock(_ process: Process, _ target: Expression) throws {
+        guard program.architecture.topology.isSharedMemory else {
+            throw MPWinError.runtime(Diagnostic(.error,
+                "USE OF SPINLOCK IN MULTICOMPUTER", target.location))
+        }
         let ref = try address(of: target, process)
         if try load(ref: ref, type: .spinlock, process: process).truthy {
             charge(timing.spinlockPoll)
@@ -1257,7 +1750,29 @@ public final class Machine: @unchecked Sendable {
                       character.isASCII && (character.isNumber || character == ".") {
                     token.append(consumeInput())
                 }
+                // Real input accepts Pascal-style exponent notation (for example 1.25E2).
+                if let exponent = peekInput(), exponent == "e" || exponent == "E" {
+                    token.append(consumeInput())
+                    if let sign = peekInput(), sign == "+" || sign == "-" {
+                        token.append(consumeInput())
+                    }
+                    while let digit = peekInput(), digit.isASCII && digit.isNumber {
+                        token.append(consumeInput())
+                    }
+                }
                 guard !token.isEmpty else {
+                    if inputLine >= inputLines.count {
+                        starvedForInput = true
+                        if let frame = process.frames.last {
+                            inputStarvationCheckpoint = InputReplayCheckpoint(
+                                processID: process.id,
+                                routineIndex: frame.routine,
+                                instructionIndex: frame.op
+                            )
+                        }
+                        throw MPWinError.runtime(Diagnostic(.error,
+                            "Input expected for numeric value: the input has no more data.", target.location))
+                    }
                     throw MPWinError.runtime(Diagnostic(.error,
                         "Input expected for numeric value.", target.location))
                 }
@@ -1335,20 +1850,52 @@ public final class Machine: @unchecked Sendable {
     /// other pointers to the old cell keep it.
     private func performNew(_ process: Process, _ target: Expression) throws {
         let ref = try address(of: target, process)
-        storeLocal(process, ref, value: .pointer(CellBox(.integer(0))))
+        let pointeeType: TypeInfo
+        if case .pointer(let pointee) = staticType(of: target, process) {
+            pointeeType = pointee
+        } else {
+            throw MPWinError.semantic(Diagnostic(.error,
+                "NEW and DISPOSE can be used only with pointer variables.", target.location))
+        }
+
+        // Pointer cells use the same flattened memory layout as locals/globals. A record
+        // or array stored as one aggregate Value would leave field/element offsets empty,
+        // so initialise every word using the pointee's declared type.
+        let initialWords = defaultWords(for: pointeeType).compactMap { $0 }
+        let cell = CellBox(initialWords.first ?? defaultValue(for: pointeeType))
+        for (address, value) in initialWords.enumerated().dropFirst() {
+            cell[address] = value
+        }
+        storeLocal(process, ref, value: .pointer(cell))
     }
 
     // MARK: Frame initialization
+
+    private func defaultValue(for type: TypeInfo) -> Value {
+        switch type {
+        case .channelOf:
+            let buffer = ChannelBuffer()
+            buffer.capacity = max(1, timing.packetSize)
+            return .channel(buffer)
+        case .array(let element, let lower, let upper):
+            let count = zip(lower, upper).reduce(1) { $0 * max(0, $1.1 - $1.0 + 1) }
+            return .array((0..<count).map { _ in defaultValue(for: element) })
+        case .record(let fields):
+            return .record(fields.map { defaultValue(for: $0.type) })
+        default:
+            return type.defaultValue
+        }
+    }
 
     private func defaultWords(for type: TypeInfo) -> [Value?] {
         switch type {
         case .array(let element, let lower, let upper):
             let count = zip(lower, upper).reduce(1) { $0 * max(0, $1.1 - $1.0 + 1) }
-            return Array(repeating: defaultWords(for: element), count: count).flatMap { $0 }.map { $0 }
+            return (0..<count).flatMap { _ in defaultWords(for: element) }
         case .record(let fields):
             return fields.flatMap { defaultWords(for: $0.type) }
         default:
-            return [type.defaultValue]
+            return [defaultValue(for: type)]
         }
     }
 
@@ -1371,13 +1918,14 @@ public final class Machine: @unchecked Sendable {
     public var status: [ProcessStatus] {
         processes.map { process in
             guard let frame = process.frames.last else {
-                return ProcessStatus(id: process.id, routineName: "-", lineNumber: 0,
+                return ProcessStatus(id: process.id, routineName: process.routineLabel, lineNumber: process.lastLine,
                                      state: process.state, processor: process.processor,
                                      blockReason: process.blockReason, readyAt: process.readyAt)
             }
             let routine = program.routines[frame.routine]
-            let line = frame.op < routine.lines.count ? routine.lines[frame.op] : 0
-            return ProcessStatus(id: process.id, routineName: routine.name, lineNumber: line,
+            let line = frame.op < routine.lines.count ? routine.lines[frame.op] : process.lastLine
+            process.lastLine = line
+            return ProcessStatus(id: process.id, routineName: process.id == 0 ? routine.name : process.routineLabel, lineNumber: line,
                                  state: process.state, processor: process.processor,
                                  blockReason: process.blockReason, readyAt: process.readyAt)
         }
@@ -1428,9 +1976,12 @@ public struct Metrics: Sendable {
 public enum ProcessorActivityKind: String, Sendable, Hashable {
     case instruction
     case contextSwitch
+    case delay
 }
 
-/// One simulated operation on a processor's local cost timeline. These are
+/// One simulated operation on a processor's local virtual-clock timeline. Event
+/// placement includes delayed intervals; `Machine.processorBusyTime` remains the
+/// separate compute/scheduler-cost total used for workload comparisons. These are
 /// simulator timing units, not host wall-clock timestamps or CPU utilization.
 public struct ProcessorActivityEvent: Sendable, Identifiable, Hashable {
     public let id: Int
@@ -1465,3 +2016,4 @@ struct SplitMix64 {
         return z ^ (z >> 31)
     }
 }
+

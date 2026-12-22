@@ -9,6 +9,21 @@ import SwiftUI
 /// SwiftUI ScrollView.
 struct PascalCodeEditor: NSViewRepresentable {
     @Binding var text: String
+    /// Source lines (1-based) that carry a breakpoint; drawn as red dots in the gutter.
+    var breakpoints: Set<Int> = []
+    /// Lines where a live process is stopped (soft highlight).
+    var activeLines: Set<Int> = []
+    /// The line to emphasise and keep in view while stepping.
+    var focusLine: Int? = nil
+    /// The source line associated with the current compiler/runtime diagnostic.
+    var diagnosticLine: Int? = nil
+    /// Scrolls to and selects a line whenever a new request arrives.
+    var revealRequest: LineRevealRequest? = nil
+    var editorTheme: MPPreferences.EditorTheme = .xcodeDark
+    var editorFontFamily: MPPreferences.EditorFontFamily = .sfMono
+    var editorFontSize: Double = MPPreferences.defaultEditorFontSize
+    /// Called with a 1-based line number when the gutter is clicked.
+    var onToggleBreakpoint: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -18,29 +33,23 @@ struct PascalCodeEditor: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = .textBackgroundColor
+        scrollView.drawsBackground = false
+        scrollView.contentView.drawsBackground = false
 
-        // Install a TextKit 1 layout stack explicitly. This keeps the ruler's
-        // NSLayoutManager glyph geometry available across macOS SDK versions.
-        // `usesTextLayoutManager` is not a public NSTextView property in all
-        // supported SDKs, so do not rely on it.
-        let textStorage = NSTextStorage()
-        let layoutManager = NSLayoutManager()
-        let textContainer = NSTextContainer(
-            containerSize: NSSize(width: CGFloat(1600), height: CGFloat.greatestFiniteMagnitude)
+        let textView = PascalNSTextView(
+            frame: NSRect(x: 0, y: 0, width: 900, height: 600)
         )
-        textContainer.widthTracksTextView = false
-        textContainer.lineFragmentPadding = 0
-        layoutManager.addTextContainer(textContainer)
-        textStorage.addLayoutManager(layoutManager)
-        let textView = PascalNSTextView(frame: .zero, textContainer: textContainer)
+        // Accessing `layoutManager` lazily sets up AppKit's properly-wired TextKit 1
+        // stack so the ruler's line-fragment geometry works across macOS versions.
+        _ = textView.layoutManager
         textView.delegate = context.coordinator
         textView.string = text
-        textView.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        textView.textColor = .textColor
-        textView.backgroundColor = .textBackgroundColor
-        textView.insertionPointColor = .controlAccentColor
+        textView.editorTheme = editorTheme
+        textView.editorFontFamily = editorFontFamily
+        textView.editorFontSize = CGFloat(editorFontSize)
+        textView.applyEditorTheme()
+        // Keep the theme's solid editor surface and insertion color; do not
+        // replace them with AppKit's dynamic default text/background colors.
         textView.drawsBackground = true
         textView.isRichText = false
         textView.isEditable = true
@@ -54,12 +63,12 @@ struct PascalCodeEditor: NSViewRepresentable {
         textView.isGrammarCheckingEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.isContinuousSpellCheckingEnabled = false
-        textView.textContainerInset = NSSize(width: 10, height: 9)
+        textView.textContainerInset = NSSize(width: 12, height: 12)
         textView.minSize = NSSize(width: 0, height: 0)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = true
-        textView.autoresizingMask = [.width]
+        textView.autoresizingMask = [.width, .height]
         if let container = textView.textContainer {
             container.widthTracksTextView = false
             container.containerSize = NSSize(width: CGFloat(1600), height: CGFloat.greatestFiniteMagnitude)
@@ -67,6 +76,10 @@ struct PascalCodeEditor: NSViewRepresentable {
         }
 
         textView.refreshSyntaxHighlighting()
+        if let container = textView.textContainer {
+            textView.layoutManager?.ensureLayout(for: container)
+        }
+        textView.sizeToFit()
         scrollView.documentView = textView
         let clipView = scrollView.contentView
         clipView.postsBoundsChangedNotifications = true
@@ -83,6 +96,15 @@ struct PascalCodeEditor: NSViewRepresentable {
         }
 
         let ruler = PascalLineNumberRuler(textView: textView, scrollView: scrollView)
+        ruler.editorTheme = editorTheme
+        ruler.breakpoints = breakpoints
+        ruler.focusLine = focusLine
+        ruler.diagnosticLine = diagnosticLine
+        context.coordinator.lastRevealID = revealRequest?.id
+        ruler.onToggleBreakpoint = onToggleBreakpoint
+        textView.activeLines = activeLines
+        textView.focusLine = focusLine
+        textView.diagnosticLine = diagnosticLine
         scrollView.verticalRulerView = ruler
         scrollView.hasVerticalRuler = true
         scrollView.rulersVisible = true
@@ -94,6 +116,19 @@ struct PascalCodeEditor: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? PascalNSTextView else { return }
         context.coordinator.parent = self
+        let themeChanged = textView.editorTheme != editorTheme
+        let fontChanged = textView.editorFontFamily != editorFontFamily
+            || abs(textView.editorFontSize - CGFloat(editorFontSize)) > 0.01
+        if themeChanged || fontChanged {
+            textView.editorTheme = editorTheme
+            textView.editorFontFamily = editorFontFamily
+            textView.editorFontSize = CGFloat(editorFontSize)
+            textView.applyEditorTheme()
+            if let ruler = scrollView.verticalRulerView as? PascalLineNumberRuler {
+                ruler.editorTheme = editorTheme
+                ruler.needsDisplay = true
+            }
+        }
         if textView.string != text {
             let selection = textView.selectedRanges
             textView.string = text
@@ -105,13 +140,50 @@ struct PascalCodeEditor: NSViewRepresentable {
                 return NSValue(range: NSRange(location: safeLocation, length: safeLength))
             }
         }
+        let contentSize = scrollView.contentSize
+        if contentSize.width > 0 || contentSize.height > 0 {
+            textView.minSize = contentSize
+            if let container = textView.textContainer {
+                textView.layoutManager?.ensureLayout(for: container)
+                let used = textView.layoutManager?.usedRect(for: container) ?? .zero
+                let targetWidth = max(contentSize.width, used.width + textView.textContainerInset.width * 2 + 24)
+                let targetHeight = max(contentSize.height, used.height + textView.textContainerInset.height * 2 + 24)
+                if abs(textView.frame.width - targetWidth) > 1 || abs(textView.frame.height - targetHeight) > 1 {
+                    textView.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+                }
+            }
+        }
         (scrollView.verticalRulerView as? PascalLineNumberRuler)?.refreshLineCount()
+
+        // Debugger markers: only redraw when something actually changed.
+        textView.activeLines = activeLines
+        textView.focusLine = focusLine
+        textView.diagnosticLine = diagnosticLine
+        if let ruler = scrollView.verticalRulerView as? PascalLineNumberRuler {
+            ruler.onToggleBreakpoint = onToggleBreakpoint
+            ruler.update(breakpoints: breakpoints, focusLine: focusLine, diagnosticLine: diagnosticLine)
+        }
+        if let focusLine, focusLine != context.coordinator.lastFocusLine {
+            textView.show(line: focusLine, select: false)
+        }
+        context.coordinator.lastFocusLine = focusLine
+        if let diagnosticLine, diagnosticLine != context.coordinator.lastDiagnosticLine {
+            textView.show(line: diagnosticLine, select: false)
+        }
+        context.coordinator.lastDiagnosticLine = diagnosticLine
+        if let request = revealRequest, request.id != context.coordinator.lastRevealID {
+            context.coordinator.lastRevealID = request.id
+            textView.show(line: request.line, select: true)
+        }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: PascalCodeEditor
         fileprivate weak var ruler: PascalLineNumberRuler?
         var scrollObserver: NSObjectProtocol?
+        var lastFocusLine: Int?
+        var lastDiagnosticLine: Int?
+        var lastRevealID: UUID?
 
         init(_ parent: PascalCodeEditor) { self.parent = parent }
 
@@ -129,16 +201,129 @@ struct PascalCodeEditor: NSViewRepresentable {
 }
 
 private final class PascalNSTextView: NSTextView {
+    /// Retains the explicit TextKit 1 storage when constructed via `init(frame:textContainer:)`.
+    var ownedTextStorage: NSTextStorage?
+    var editorTheme: MPPreferences.EditorTheme = .xcodeDark
+    var editorFontFamily: MPPreferences.EditorFontFamily = .sfMono
+    var editorFontSize: CGFloat = CGFloat(MPPreferences.defaultEditorFontSize)
+    var editorPalette: MPCodePalette { MPCodePalette(theme: editorTheme) }
+    var configuredCodeFont: NSFont {
+        NSFont(name: editorFontFamily.postScriptName, size: editorFontSize)
+            ?? NSFont.monospacedSystemFont(ofSize: editorFontSize, weight: .regular)
+    }
+
+    func applyEditorTheme() {
+        let palette = editorPalette
+        backgroundColor = palette.background
+        font = configuredCodeFont
+        textColor = palette.foreground
+        insertionPointColor = palette.keyword
+        drawsBackground = true
+        refreshSyntaxHighlighting()
+        needsDisplay = true
+    }
+
+    /// Lines where some live process is stopped (soft tint).
+    var activeLines: Set<Int> = [] {
+        didSet { if oldValue != activeLines { needsDisplay = true } }
+    }
+    /// The emphasised line (stronger tint).
+    var focusLine: Int? {
+        didSet { if oldValue != focusLine { needsDisplay = true } }
+    }
+    /// The line currently reported by the compiler/runtime. Kept separate from the
+    /// debugger focus so diagnostics cannot be mistaken for a paused process.
+    var diagnosticLine: Int? {
+        didSet { if oldValue != diagnosticLine { needsDisplay = true } }
+    }
+
+    /// The character range of a 1-based line, including its line break.
+    private func range(ofLine line: Int) -> NSRange? {
+        let source = string as NSString
+        guard line >= 1 else { return nil }
+        if source.length == 0 { return line == 1 ? NSRange(location: 0, length: 0) : nil }
+        var lineStart = 0
+        var current = 1
+        while lineStart < source.length {
+            var lineEnd = 0
+            source.getLineStart(nil, end: &lineEnd, contentsEnd: nil,
+                                for: NSRange(location: lineStart, length: 0))
+            if current == line { return NSRange(location: lineStart, length: max(0, lineEnd - lineStart)) }
+            if lineEnd <= lineStart { break }
+            lineStart = lineEnd
+            current += 1
+        }
+        return nil
+    }
+
+    /// Scrolls a line into view, optionally selecting it and taking keyboard focus.
+    func show(line: Int, select: Bool) {
+        // Deferred: this can be called while SwiftUI is updating the view.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let lineRange = self.range(ofLine: line) else { return }
+            if select {
+                self.setSelectedRange(lineRange)
+                self.window?.makeFirstResponder(self)
+            }
+            self.scrollRangeToVisible(lineRange)
+        }
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard let layoutManager,
+              !(activeLines.isEmpty && focusLine == nil && diagnosticLine == nil) else { return }
+        var lines = activeLines
+        if let focusLine { lines.insert(focusLine) }
+        if let diagnosticLine { lines.insert(diagnosticLine) }
+        for line in lines {
+            guard let lineRange = range(ofLine: line), (string as NSString).length > 0 else { continue }
+            let glyphRange = layoutManager.glyphRange(
+                forCharacterRange: NSRange(location: lineRange.location, length: max(1, lineRange.length)),
+                actualCharacterRange: nil)
+            guard glyphRange.location < layoutManager.numberOfGlyphs else { continue }
+            let tint: NSColor
+            if line == diagnosticLine {
+                tint = editorPalette.diagnosticLine.withAlphaComponent(0.16)
+            } else if line == focusLine {
+                tint = editorPalette.focusLine.withAlphaComponent(0.28)
+            } else {
+                tint = editorPalette.activeLine.withAlphaComponent(0.12)
+            }
+            tint.setFill()
+            var glyph = glyphRange.location
+            let glyphEnd = NSMaxRange(glyphRange)
+            while glyph < glyphEnd {
+                var fragmentRange = NSRange(location: 0, length: 0)
+                var fragment = layoutManager.lineFragmentRect(
+                    forGlyphAt: glyph,
+                    effectiveRange: &fragmentRange,
+                    withoutAdditionalLayout: false
+                )
+                if fragmentRange.length == 0 { break }
+                fragment.origin.x = 0
+                fragment.size.width = bounds.width
+                fragment.origin.y += textContainerOrigin.y
+                if fragment.intersects(rect) {
+                    NSBezierPath(rect: fragment).fill()
+                }
+                glyph = max(glyph + 1, NSMaxRange(fragmentRange))
+            }
+        }
+    }
+
     /// Lightweight lexical coloring for the MPWin/Pascal dialect. Parsing and
     /// diagnostics remain owned by MPWinCore; this is editor presentation only.
     func refreshSyntaxHighlighting() {
         guard let storage = textStorage else { return }
         let fullRange = NSRange(location: 0, length: (string as NSString).length)
+        let codeFont = configuredCodeFont
+        let palette = editorPalette
+        typingAttributes = [.font: codeFont, .foregroundColor: palette.foreground]
         guard fullRange.length > 0 else { return }
 
-        let codeFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         storage.beginEditing()
-        storage.addAttributes([.font: codeFont, .foregroundColor: NSColor.textColor], range: fullRange)
+        storage.addAttributes([.font: codeFont, .foregroundColor: palette.foreground], range: fullRange)
 
         func paint(_ pattern: String, color: NSColor,
                    options: NSRegularExpression.Options = []) {
@@ -152,16 +337,16 @@ private final class PascalNSTextView: NSTextView {
 
         let words: NSRegularExpression.Options = [.caseInsensitive]
         paint("\\b(program|architecture|const|type|var|shared|procedure|function|begin|end|if|then|else|case|of|while|do|repeat|until|for|to|downto|forall|grouping|fork|join|port|with|array|record|channel|spinlock|integer|real|boolean|char|nil|true|false)\\b",
-              color: .systemPurple, options: words)
+              color: palette.keyword, options: words)
         paint("\\b(abs|sqr|odd|chr|ord|succ|pred|round|trunc|sin|cos|exp|ln|sqrt|arctan|eof|eoln|read|readln|write|writeln|new|dispose|lock|unlock|duration|seqtime|clock)\\b",
-              color: .systemBlue, options: words)
-        paint("%[A-Za-z][A-Za-z0-9]*", color: .systemPink, options: [.caseInsensitive])
-        paint("\\b[0-9]+(?:\\.[0-9]+)?\\b", color: .systemOrange)
-        paint("'(?:''|[^'])*'", color: .systemGreen)
+              color: palette.builtin, options: words)
+        paint("%[A-Za-z][A-Za-z0-9]*", color: palette.directive, options: [.caseInsensitive])
+        paint("\\b[0-9]+(?:\\.[0-9]+)?\\b", color: palette.number)
+        paint("'(?:''|[^'])*'", color: palette.string)
         paint("\\{[\\s\\S]*?\\}|\\(\\*[\\s\\S]*?\\*\\)|//[^\\r\\n]*",
-              color: .secondaryLabelColor)
+              color: palette.comment)
         storage.endEditing()
-        typingAttributes = [.font: codeFont, .foregroundColor: NSColor.textColor]
+        typingAttributes = [.font: codeFont, .foregroundColor: palette.foreground]
     }
 
     override func keyDown(with event: NSEvent) {
@@ -170,14 +355,121 @@ private final class PascalNSTextView: NSTextView {
     }
 }
 
+private struct MPCodePalette {
+    let theme: MPPreferences.EditorTheme
+    private func color(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> NSColor {
+        NSColor(calibratedRed: red, green: green, blue: blue, alpha: 1)
+    }
+    var background: NSColor {
+        switch theme {
+        case .xcodeDark: return color(0.12, 0.13, 0.16)
+        case .xcodeLight: return color(0.99, 0.99, 1.00)
+        case .monokai: return color(0.16, 0.16, 0.14)
+        case .solarizedDark: return color(0.00, 0.17, 0.21)
+        }
+    }
+    var foreground: NSColor {
+        switch theme {
+        case .xcodeDark: return color(0.88, 0.89, 0.92)
+        case .xcodeLight: return color(0.16, 0.17, 0.20)
+        case .monokai: return color(0.97, 0.96, 0.90)
+        case .solarizedDark: return color(0.51, 0.58, 0.59)
+        }
+    }
+    var keyword: NSColor {
+        switch theme {
+        case .monokai: return color(0.98, 0.15, 0.39)
+        case .solarizedDark: return color(0.52, 0.60, 0.00)
+        default: return color(0.74, 0.49, 0.94)
+        }
+    }
+    var builtin: NSColor {
+        switch theme {
+        case .monokai: return color(0.40, 0.82, 0.90)
+        case .solarizedDark: return color(0.15, 0.55, 0.82)
+        default: return color(0.30, 0.68, 0.96)
+        }
+    }
+    var directive: NSColor {
+        switch theme {
+        case .monokai: return color(0.68, 0.51, 0.95)
+        case .solarizedDark: return color(0.83, 0.20, 0.45)
+        default: return color(0.83, 0.40, 0.65)
+        }
+    }
+    var number: NSColor {
+        switch theme {
+        case .monokai: return color(0.99, 0.59, 0.25)
+        case .solarizedDark: return color(0.80, 0.29, 0.09)
+        default: return color(0.90, 0.58, 0.24)
+        }
+    }
+    var string: NSColor {
+        switch theme {
+        case .monokai: return color(0.90, 0.86, 0.45)
+        case .solarizedDark: return color(0.16, 0.63, 0.60)
+        default: return color(0.35, 0.73, 0.53)
+        }
+    }
+    var comment: NSColor {
+        switch theme {
+        case .xcodeDark: return color(0.48, 0.51, 0.56)
+        case .xcodeLight: return color(0.48, 0.50, 0.54)
+        case .monokai: return color(0.52, 0.52, 0.47)
+        case .solarizedDark: return color(0.39, 0.48, 0.48)
+        }
+    }
+    var activeLine: NSColor {
+        theme == .xcodeLight ? color(0.20, 0.44, 0.90) : color(0.35, 0.55, 0.95)
+    }
+    var focusLine: NSColor { color(0.96, 0.68, 0.20) }
+    var diagnosticLine: NSColor { color(0.91, 0.22, 0.25) }
+}
+
 private final class PascalLineNumberRuler: NSRulerView {
     private weak var textView: NSTextView?
+    var editorTheme: MPPreferences.EditorTheme = .xcodeDark
+    var breakpoints: Set<Int> = []
+    var focusLine: Int?
+    var diagnosticLine: Int?
+    var onToggleBreakpoint: (Int) -> Void = { _ in }
+
+    func update(breakpoints newBreakpoints: Set<Int>, focusLine newFocus: Int?, diagnosticLine newDiagnosticLine: Int?) {
+        guard newBreakpoints != breakpoints || newFocus != focusLine || newDiagnosticLine != diagnosticLine else { return }
+        breakpoints = newBreakpoints
+        focusLine = newFocus
+        diagnosticLine = newDiagnosticLine
+        needsDisplay = true
+    }
+
+    /// Clicking the gutter toggles a breakpoint on the clicked source line.
+    override func mouseDown(with event: NSEvent) {
+        guard let textView, let layoutManager = textView.layoutManager,
+              let container = textView.textContainer else { return }
+        let pointInText = textView.convert(convert(event.locationInWindow, from: nil), from: self)
+        let y = pointInText.y - textView.textContainerOrigin.y
+        let used = layoutManager.usedRect(for: container)
+        guard y >= 0, y <= used.maxY else { return }
+        let index = layoutManager.characterIndex(
+            for: NSPoint(x: 1, y: y), in: container,
+            fractionOfDistanceBetweenInsertionPoints: nil)
+        let source = textView.string as NSString
+        var line = 1
+        var position = 0
+        let limit = min(index, source.length)
+        while position < limit {
+            if source.character(at: position) == 10 { line += 1 }
+            position += 1
+        }
+        onToggleBreakpoint(line)
+    }
 
     init(textView: NSTextView, scrollView: NSScrollView) {
         self.textView = textView
         super.init(scrollView: scrollView, orientation: .verticalRuler)
         clientView = textView
         ruleThickness = 44
+        clipsToBounds = true
     }
 
     required init(coder: NSCoder) {
@@ -188,7 +480,7 @@ private final class PascalLineNumberRuler: NSRulerView {
         guard let textView else { return }
         let lineCount = max(1, (textView.string as NSString).components(separatedBy: "\n").count)
         let digits = max(2, String(lineCount).count)
-        let desiredThickness = CGFloat(digits) * 8.5 + 19
+        let desiredThickness = CGFloat(digits) * 8.5 + 29
         if abs(ruleThickness - desiredThickness) > 0.5 {
             ruleThickness = desiredThickness
         }
@@ -196,16 +488,25 @@ private final class PascalLineNumberRuler: NSRulerView {
     }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
+        let palette = MPCodePalette(theme: editorTheme)
+        let gutterBackground = palette.background.blended(withFraction: 0.03, of: palette.foreground) ?? palette.background
+        let clipped = NSRect(x: 0, y: rect.minY, width: ruleThickness, height: rect.height).intersection(bounds)
+        gutterBackground.setFill()
+        clipped.fill()
+
+        let dividerRect = NSRect(x: ruleThickness - 1, y: clipped.minY, width: 1, height: clipped.height)
+        palette.foreground.withAlphaComponent(0.09).setFill()
+        dividerRect.fill()
+
         guard let textView,
-              let layoutManager = textView.layoutManager,
-              let textContainer = textView.textContainer else { return }
+              let layoutManager = textView.layoutManager else { return }
 
         let source = textView.string as NSString
         let lineHeight = max(1, textView.font?.boundingRectForFont.height ?? 16)
-        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: max(9, lineHeight - 2), weight: .regular)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: NSColor.secondaryLabelColor
+            .foregroundColor: palette.foreground.withAlphaComponent(0.45)
         ]
         let textOrigin = textView.textContainerOrigin
         // NSRulerView is only as tall as the viewport, not the whole document.
@@ -230,10 +531,34 @@ private final class PascalLineNumberRuler: NSRulerView {
                 + max(0, (fragment.height - lineHeight) / 2)
             let y = convert(NSPoint(x: 0, y: textY), from: textView).y
             if y + lineHeight >= rect.minY && y <= rect.maxY {
-                let label = NSAttributedString(string: String(lineNumber), attributes: attributes)
+                var lineAttributes = attributes
+                if lineNumber == diagnosticLine {
+                    lineAttributes[.foregroundColor] = NSColor.systemRed
+                    let errorStripe = NSRect(x: 0, y: y + 1, width: 3, height: max(2, lineHeight - 2))
+                    NSColor.systemRed.setFill()
+                    NSBezierPath(roundedRect: errorStripe, xRadius: 1.5, yRadius: 1.5).fill()
+                }
+                let label = NSAttributedString(string: String(lineNumber), attributes: lineAttributes)
                 let labelSize = label.size()
                 label.draw(at: NSPoint(x: ruleThickness - labelSize.width - 9,
                                        y: y + (lineHeight - labelSize.height) / 2))
+                let marker: CGFloat = 9
+                let markerRect = NSRect(x: 5, y: y + (lineHeight - marker) / 2,
+                                        width: marker, height: marker)
+                if breakpoints.contains(lineNumber) {
+                    NSColor.systemRed.setFill()
+                    NSBezierPath(ovalIn: markerRect).fill()
+                }
+                if lineNumber == focusLine {
+                    // A small arrow beside the dot marks where execution is paused.
+                    let arrow = NSBezierPath()
+                    arrow.move(to: NSPoint(x: markerRect.minX + 11, y: markerRect.midY))
+                    arrow.line(to: NSPoint(x: markerRect.minX + 4, y: markerRect.minY - 1))
+                    arrow.line(to: NSPoint(x: markerRect.minX + 4, y: markerRect.maxY + 1))
+                    arrow.close()
+                    NSColor.systemOrange.setFill()
+                    arrow.fill()
+                }
             }
             lineNumber += 1
             if lineEnd <= lineStart { break }
@@ -258,3 +583,4 @@ private final class PascalLineNumberRuler: NSRulerView {
 }
 
 #endif
+

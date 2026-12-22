@@ -1,6 +1,10 @@
 // swift-tools-version: 6.0
 // Created by Amirali Yazdani on 10/16/26.
+import Foundation
 import PackageDescription
+
+let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let embeddedInfoPlist = "\(packageRoot)/Sources/MultiPascalMac/Info.plist"
 
 let package = Package(
     name: "MultiPascalMac",
@@ -33,7 +37,7 @@ let package = Package(
                     "-Xlinker", "-sectcreate",
                     "-Xlinker", "__TEXT",
                     "-Xlinker", "__info_plist",
-                    "-Xlinker", "Sources/MultiPascalMac/Info.plist",
+                    "-Xlinker", embeddedInfoPlist,
                 ], .when(platforms: [.macOS]))
             ]
         ),

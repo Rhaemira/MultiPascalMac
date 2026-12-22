@@ -194,7 +194,6 @@ public indirect enum Statement: Sendable {
     case write([WriteItem], Bool, SourceLocation)
     case pointerNew(Expression, SourceLocation)
     case pointerDispose(Expression, SourceLocation)
-    case halt(SourceLocation)
 
     public var location: SourceLocation {
         switch self {
@@ -205,7 +204,7 @@ public indirect enum Statement: Sendable {
              .join(let l), .port(_, _, let l), .allocate(_, _, let l),
              .duration(_, let l), .lock(_, let l), .unlock(_, let l),
              .seqoff(let l), .seqon(let l), .read(_, _, let l), .write(_, _, let l),
-             .pointerNew(_, let l), .pointerDispose(_, let l), .halt(let l),
+             .pointerNew(_, let l), .pointerDispose(_, let l),
              .declarationBlock(_, let l):
             return l
         }
@@ -274,6 +273,40 @@ public enum Topology: String, Sendable, CaseIterable {
     case fullconnect = "Fullconnect"
 
     public var isSharedMemory: Bool { self == .shared }
+
+    /// Shortest communication hop count between two processor identifiers.
+    /// The recovered specification defines the topology families; coordinates use
+    /// row-major processor numbering for mesh architectures.
+    public func hopDistance(parameter n: Int, from source: Int, to destination: Int) -> Int {
+        let count = processorCount(parameter: n)
+        guard n > 0, source >= 0, destination >= 0,
+              source < count, destination < count else { return 0 }
+        if source == destination || self == .shared { return 0 }
+        let delta = abs(source - destination)
+        switch self {
+        case .shared: return 0
+        case .line: return delta
+        case .ring: return min(delta, n - delta)
+        case .bus, .fullconnect: return 1
+        case .mesh2, .torus:
+            let (sr, sc) = (source / n, source % n)
+            let (dr, dc) = (destination / n, destination % n)
+            let row = abs(sr - dr)
+            let column = abs(sc - dc)
+            return self == .torus ? min(row, n - row) + min(column, n - column)
+                                  : row + column
+        case .mesh3:
+            let plane = n * n
+            let sz = source / plane, sy = (source / n) % n, sx = source % n
+            let dz = destination / plane, dy = (destination / n) % n, dx = destination % n
+            return abs(sz - dz) + abs(sy - dy) + abs(sx - dx)
+        case .hypercube:
+            return (source ^ destination).nonzeroBitCount
+        case .star:
+            // Processor 0 is the hub; all remaining processors are leaves.
+            return source == 0 || destination == 0 ? 1 : 2
+        }
+    }
 
     /// Total processor count for a given architecture parameter, per the manual.
     ///

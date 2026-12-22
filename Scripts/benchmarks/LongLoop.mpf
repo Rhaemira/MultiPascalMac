@@ -1,0 +1,8 @@
+program BenchmarkLongLoop;
+var i, checksum: Integer;
+begin
+  checksum := 0;
+  for i := 1 to 200000 do
+    checksum := checksum + (i mod 13);
+  writeln(checksum);
+end.

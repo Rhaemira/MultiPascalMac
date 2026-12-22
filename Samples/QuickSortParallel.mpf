@@ -1,0 +1,59 @@
+program QuickSortParallel;
+(* Recursive Fork/Join Parallel Quicksort *)
+Architecture Shared(4);
+const
+  N = 12;
+var
+  A: array[1..N] of Integer;
+  i: Integer;
+
+procedure ParallelQuickSort(lo, hi, depth: Integer);
+var pivot, leftIdx, rightIdx, t: Integer;
+    didFork: Boolean;
+begin
+  if lo < hi then
+  begin
+    pivot := A[(lo + hi) div 2];
+    leftIdx := lo;
+    rightIdx := hi;
+    while leftIdx <= rightIdx do
+    begin
+      while A[leftIdx] < pivot do leftIdx := leftIdx + 1;
+      while A[rightIdx] > pivot do rightIdx := rightIdx - 1;
+      if leftIdx <= rightIdx then
+      begin
+        t := A[leftIdx];
+        A[leftIdx] := A[rightIdx];
+        A[rightIdx] := t;
+        leftIdx := leftIdx + 1;
+        rightIdx := rightIdx - 1;
+      end;
+    end;
+    didFork := FALSE;
+    if (lo < rightIdx) and (depth < 2) then
+    begin
+      fork ParallelQuickSort(lo, rightIdx, depth + 1);
+      didFork := TRUE;
+    end
+    else if lo < rightIdx then
+      ParallelQuickSort(lo, rightIdx, depth + 1);
+
+    if leftIdx < hi then
+      ParallelQuickSort(leftIdx, hi, depth + 1);
+
+    if didFork then
+      join;
+  end;
+end;
+
+begin
+  A[1] := 34;  A[2] := 8;   A[3] := 64;  A[4] := 51;
+  A[5] := 32;  A[6] := 21;  A[7] := 5;   A[8] := 89;
+  A[9] := 13;  A[10] := 2;  A[11] := 77; A[12] := 44;
+
+  ParallelQuickSort(1, N, 0);
+
+  for i := 1 to N do
+    write(A[i], ' ');
+  writeln;
+end.

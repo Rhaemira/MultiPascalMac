@@ -1,0 +1,65 @@
+program ShearSortParallel;
+(* 2D Mesh Shear Sort on a 4x4 grid of 16 processors *)
+Architecture Mesh2(4);
+const
+  M = 4;
+var
+  Grid: array[0..3, 0..3] of Integer;
+  phase, r, c: Integer;
+
+procedure SortRow(row: Integer; descending: Boolean);
+var i, j, t: Integer;
+    swapNeeded: Boolean;
+begin
+  for i := 0 to M - 2 do
+    for j := 0 to M - 2 - i do
+    begin
+      if descending then swapNeeded := Grid[row, j] < Grid[row, j + 1]
+      else swapNeeded := Grid[row, j] > Grid[row, j + 1];
+      if swapNeeded then
+      begin
+        t := Grid[row, j];
+        Grid[row, j] := Grid[row, j + 1];
+        Grid[row, j + 1] := t;
+      end;
+    end;
+end;
+
+procedure SortCol(col: Integer);
+var i, j, t: Integer;
+begin
+  for i := 0 to M - 2 do
+    for j := 0 to M - 2 - i do
+      if Grid[j, col] > Grid[j + 1, col] then
+      begin
+        t := Grid[j, col];
+        Grid[j, col] := Grid[j + 1, col];
+        Grid[j + 1, col] := t;
+      end;
+end;
+
+begin
+  Grid[0, 0] := 15; Grid[0, 1] := 3;  Grid[0, 2] := 11; Grid[0, 3] := 8;
+  Grid[1, 0] := 6;  Grid[1, 1] := 14; Grid[1, 2] := 1;  Grid[1, 3] := 12;
+  Grid[2, 0] := 16; Grid[2, 1] := 4;  Grid[2, 2] := 9;  Grid[2, 3] := 2;
+  Grid[3, 0] := 10; Grid[3, 1] := 7;  Grid[3, 2] := 13; Grid[3, 3] := 5;
+
+  (* log2(4) + 1 = 3 row+column phases *)
+  for phase := 1 to 3 do
+  begin
+    forall r := 0 to M - 1 do
+      SortRow(r, (r mod 2) = 1);
+    forall c := 0 to M - 1 do
+      SortCol(c);
+  end;
+  (* Final snake-order row pass *)
+  forall r := 0 to M - 1 do
+    SortRow(r, (r mod 2) = 1);
+
+  for r := 0 to M - 1 do
+  begin
+    for c := 0 to M - 1 do
+      write(Grid[r, c]:3);
+    writeln;
+  end;
+end.

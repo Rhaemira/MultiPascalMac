@@ -1,0 +1,77 @@
+program MergeSortParallel;
+(* Recursive Fork/Join Parallel Merge Sort *)
+Architecture Shared(4);
+const
+  N = 12;
+var
+  A, Tmp: array[1..N] of Integer;
+  i: Integer;
+
+procedure MergeHalves(lo, mid, hi: Integer);
+var leftIdx, rightIdx, dst: Integer;
+begin
+  leftIdx := lo;
+  rightIdx := mid + 1;
+  dst := lo;
+  while (leftIdx <= mid) and (rightIdx <= hi) do
+  begin
+    if A[leftIdx] <= A[rightIdx] then
+    begin
+      Tmp[dst] := A[leftIdx];
+      leftIdx := leftIdx + 1;
+    end
+    else
+    begin
+      Tmp[dst] := A[rightIdx];
+      rightIdx := rightIdx + 1;
+    end;
+    dst := dst + 1;
+  end;
+  while leftIdx <= mid do
+  begin
+    Tmp[dst] := A[leftIdx];
+    leftIdx := leftIdx + 1;
+    dst := dst + 1;
+  end;
+  while rightIdx <= hi do
+  begin
+    Tmp[dst] := A[rightIdx];
+    rightIdx := rightIdx + 1;
+    dst := dst + 1;
+  end;
+  for dst := lo to hi do
+    A[dst] := Tmp[dst];
+end;
+
+procedure ParallelMergeSort(lo, hi, depth: Integer);
+var mid: Integer;
+begin
+  if lo < hi then
+  begin
+    mid := (lo + hi) div 2;
+    if depth < 2 then
+    begin
+      fork ParallelMergeSort(lo, mid, depth + 1);
+      ParallelMergeSort(mid + 1, hi, depth + 1);
+      join;
+    end
+    else
+    begin
+      ParallelMergeSort(lo, mid, depth + 1);
+      ParallelMergeSort(mid + 1, hi, depth + 1);
+    end;
+    MergeHalves(lo, mid, hi);
+  end;
+end;
+
+begin
+  A[1] := 42;  A[2] := 7;   A[3] := 99;  A[4] := 15;
+  A[5] := 3;   A[6] := 64;  A[7] := 28;  A[8] := 11;
+  A[9] := 55;  A[10] := 1;  A[11] := 80; A[12] := 19;
+
+  ParallelMergeSort(1, N, 0);
+
+  for i := 1 to N do
+    write(A[i], ' ');
+  writeln;
+end.

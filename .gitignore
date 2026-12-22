@@ -12,3 +12,6 @@ DerivedData/
 xcuserdata/
 *.xccheckout
 *.moved-aside
+
+__pycache__/
+*.py[cod]

@@ -1,0 +1,61 @@
+program WorkerPoolDynamic;
+(* Dynamic Fork/Join Worker Pool with Spinlock-protected task queue *)
+Architecture Shared(4);
+const
+  NumTasks = 8;
+  PoolSize = 3;
+var
+  results: array[1..NumTasks] of Integer;
+  queueLock: Spinlock;
+  activeCount, nextTask, i, tid, spawned: Integer;
+
+procedure Worker(id, work: Integer);
+var k, acc: Integer;
+begin
+  duration(10 * ((id mod 3) + 1));
+  acc := 0;
+  for k := 1 to work do
+    acc := acc + k;
+  results[id] := acc;
+  lock(queueLock);
+  activeCount := activeCount - 1;
+  unlock(queueLock);
+end;
+
+begin
+  nextTask := 1;
+  activeCount := 0;
+  spawned := 0;
+
+  (* Fill the initial worker pool up to PoolSize concurrent workers *)
+  while (spawned < PoolSize) and (nextTask <= NumTasks) do
+  begin
+    tid := nextTask;
+    nextTask := nextTask + 1;
+    lock(queueLock);
+    activeCount := activeCount + 1;
+    unlock(queueLock);
+    fork Worker(tid, tid * 3);
+    spawned := spawned + 1;
+  end;
+
+  (* As each single worker finishes (1-for-1 JOIN), dispatch the next task *)
+  while nextTask <= NumTasks do
+  begin
+    join;
+    tid := nextTask;
+    nextTask := nextTask + 1;
+    lock(queueLock);
+    activeCount := activeCount + 1;
+    unlock(queueLock);
+    fork Worker(tid, tid * 3);
+  end;
+
+  (* Join the remaining in-flight workers in the pool *)
+  for i := 1 to spawned do
+    join;
+
+  for i := 1 to NumTasks do
+    write(results[i], ' ');
+  writeln;
+end.

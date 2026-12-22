@@ -6,6 +6,5 @@ var i: Integer;
 begin
   forall i := 1 to 8 do
     a[i] := i * i;
-  join;
   writeln(a[1], ' ', a[8]);
 end.

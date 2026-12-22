@@ -1,0 +1,47 @@
+program PipelineChannels;
+(* 4-stage Linear Pipeline communicating via an array of Channels *)
+Architecture Line(4);
+const
+  LastStage = 3;
+var
+  PipeValue: array[0..LastStage] of Channel of Integer;
+  outputCount, v: Integer;
+
+procedure Stage(p: Integer);
+var token: Integer;
+begin
+  token := PipeValue[p - 1];
+  while token <> -1 do
+  begin
+    duration(10);
+    PipeValue[p] := token * 2 + p;
+    token := PipeValue[p - 1];
+  end;
+  PipeValue[p] := -1;
+end;
+
+begin
+  for outputCount := 1 to LastStage do
+    fork (@outputCount Port PipeValue[outputCount - 1]) Stage(outputCount);
+
+  (* Stream tokens through stages within MPWin default packet buffer size *)
+  PipeValue[0] := 1;
+  PipeValue[0] := 2;
+  duration(15);
+  PipeValue[0] := 3;
+  PipeValue[0] := 4;
+  duration(15);
+  PipeValue[0] := -1;
+
+  (* Collect processed tokens exiting the final channel *)
+  v := PipeValue[LastStage];
+  while v <> -1 do
+  begin
+    write(v, ' ');
+    v := PipeValue[LastStage];
+  end;
+  writeln;
+
+  for outputCount := 1 to LastStage do
+    join;
+end.

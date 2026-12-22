@@ -1,0 +1,62 @@
+program BitonicSortParallel;
+(* Batcher's Bitonic Sorting Network for N = 8 on a 3D Hypercube (8 processors) *)
+Architecture Hypercube(3);
+const
+  N = 8;
+var
+  A: array[0..7] of Integer;
+  Next: array[0..7] of Integer;
+  stage, step, i, partner, k: Integer;
+  ascending: Boolean;
+begin
+  A[0] := 37; A[1] := 14; A[2] := 88; A[3] := 5;
+  A[4] := 62; A[5] := 29; A[6] := 91; A[7] := 18;
+
+  stage := 2;
+  while stage <= N do
+  begin
+    step := stage div 2;
+    while step >= 1 do
+    begin
+      forall i := 0 to N - 1 do (@i)
+      begin
+        if ((i div step) mod 2) = 0 then
+          partner := i + step
+        else
+          partner := i - step;
+
+        ascending := ((i div stage) mod 2) = 0;
+
+        if i < partner then
+        begin
+          if ascending then
+          begin
+            if A[i] <= A[partner] then Next[i] := A[i] else Next[i] := A[partner];
+          end
+          else
+          begin
+            if A[i] >= A[partner] then Next[i] := A[i] else Next[i] := A[partner];
+          end;
+        end
+        else
+        begin
+          if ascending then
+          begin
+            if A[i] >= A[partner] then Next[i] := A[i] else Next[i] := A[partner];
+          end
+          else
+          begin
+            if A[i] <= A[partner] then Next[i] := A[i] else Next[i] := A[partner];
+          end;
+        end;
+      end;
+      for k := 0 to N - 1 do A[k] := Next[k];
+      step := step div 2;
+    end;
+    stage := stage * 2;
+  end;
+
+  for k := 0 to N - 1 do
+    write(A[k], ' ');
+  writeln;
+end.

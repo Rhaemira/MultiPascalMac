@@ -4,7 +4,7 @@ set -euo pipefail
 cd "${0:A:h}"
 
 APP_NAME="Multi-Pascal Mac.app"
-VERSION="1.1"
+VERSION="${VERSION:-1.1.0}"
 AUTHOR_SLUG="Amirali-Yazdani"
 SIGNING_IDENTITY="${SIGNING_IDENTITY:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
@@ -19,7 +19,7 @@ if [[ -n "$NOTARY_PROFILE" && -z "$SIGNING_IDENTITY" ]]; then
   exit 2
 fi
 
-"$PWD/BuildMacApp.command"
+VERSION="$VERSION" "$PWD/BuildMacApp.command"
 APP="$PWD/$APP_NAME"
 mkdir -p "$OUTPUT_DIR"
 
@@ -44,9 +44,9 @@ fi
 # Standard Mac drag-to-Applications DMG layout.
 ditto "$APP" "$STAGING/$APP_NAME"
 ln -s /Applications "$STAGING/Applications"
-cat > "$STAGING/Read Me - Installation.txt" <<'INSTALL'
+cat > "$STAGING/Read Me - Installation.txt" <<INSTALL
 MULTI-PASCAL MAC
-Created by Amirali Yazdani · Version 1.1
+Created by Amirali Yazdani · Version ${VERSION}
 
 Install:
 1. Drag "Multi-Pascal Mac.app" onto the Applications shortcut in this window.

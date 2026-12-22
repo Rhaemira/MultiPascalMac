@@ -495,6 +495,13 @@ public struct Parser {
             let spawn = try parseSpawn()
             return .allocate(processor, spawn, location)
 
+        case .symbol(.lparen) where peek(1).isSymbol(.at) || peek(1).isKeyword(.port):
+            let spawn = try parseSpawn()
+            if let processor = spawn.processor {
+                return .allocate(processor, ProcessSpawn(ports: spawn.ports, body: spawn.body), location)
+            }
+            return .port(spawn.ports, spawn.body, location)
+
         case .keyword(.duration):
             _ = advance()
             try expect(.lparen)
@@ -641,7 +648,7 @@ public struct Parser {
         var ports: [Expression] = []
         repeat {
             ports.append(try parseExpression())
-        } while match(.semicolon)
+        } while match(.semicolon) || match(.comma)
         return ports
     }
 
@@ -792,6 +799,17 @@ public struct Parser {
 
     public mutating func parseExpression() throws -> Expression {
         try parseLevel(0)
+    }
+
+    /// Parses one complete expression and rejects trailing tokens. This is used by
+    /// debugger watch expressions, where silently ignoring a suffix would be misleading.
+    public mutating func parseCompleteExpression() throws -> Expression {
+        let expression = try parseExpression()
+        guard current.isEOF else {
+            throw MPWinError.syntax(Diagnostic(.error,
+                "Unexpected token after watch expression: \(current.text)", current.location))
+        }
+        return expression
     }
 
     private mutating func parseLevel(_ level: Int) throws -> Expression {

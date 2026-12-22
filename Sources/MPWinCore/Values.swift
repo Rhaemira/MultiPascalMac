@@ -133,6 +133,21 @@ public indirect enum TypeInfo: Sendable, Equatable {
         return fields.first { $0.name.lowercased() == target }
     }
 
+    public var containsChannel: Bool {
+        switch self {
+        case .channelOf:
+            return true
+        case .array(let element, _, _):
+            return element.containsChannel
+        case .pointer(let pointee):
+            return pointee.containsChannel
+        case .record(let fields):
+            return fields.contains { $0.type.containsChannel }
+        default:
+            return false
+        }
+    }
+
     /// Default value a freshly declared location starts with.
     public var defaultValue: Value {
         switch self {
@@ -166,6 +181,8 @@ public struct RecordField: Sendable, Equatable {
 /// by construction (one global virtual clock), so unchecked conformance is sound here.
 public final class ChannelBuffer: @unchecked Sendable {
     public var queue: [Value] = []
+    /// Virtual arrival time for each queued packet, parallel to `queue`.
+    public var deliveryTimes: [Int] = []
     /// Receiver process/port binding recorded by the `Port` statement.
     public var receiverProcess: Int?
     public var receiverPortIndex: Int?
@@ -318,8 +335,15 @@ public struct MemoryRef: Sendable, Hashable {
 // MARK: - Output formatting
 
 public enum Format {
+    /// Maximum width/precision accepted from source-level formatting fields. This prevents
+    /// malformed input from asking Foundation to allocate arbitrarily large strings.
+    public static let maximumFieldWidth = 256
+    public static let maximumDecimals = 32
+
     /// `WRITE`/`WRITELN` field formatting: `V`, `V:W`, `V:W:D`.
     public static func write(_ value: Value, width: Int?, decimals: Int?) -> String {
+        let width = width.map { min(max(0, $0), maximumFieldWidth) }
+        let decimals = decimals.map { min(max(0, $0), maximumDecimals) }
         switch value {
         case .real(let number):
             if let width, let decimals {
