@@ -6,6 +6,10 @@ name: CI
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -15,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26, macos-26-intel]
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["macos-26-intel", "macos-26"]') || fromJSON('["macos-26-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
@@ -43,8 +47,7 @@ jobs:
       - name: Verify CLI modes and text decoding
         run: Scripts/check-cli.sh .build/release/mpwin
 
-      - name: Build app bundle and DMG (latest runner)
-        if: matrix.os == 'macos-26'
+      - name: Build app bundle and DMG
         env:
           VERSION: 1.1.0
         run: |

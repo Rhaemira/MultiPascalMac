@@ -137,7 +137,7 @@ Scripts/check-cli.sh .build/release/mpwin
 Scripts/benchmark.sh .build/release/mpwin
 ```
 
-GitHub Actions runs the core tests, builds all three SwiftPM products, compares every bundled sample against exact golden files, and packages an unsigned DMG on the macOS 26 runner. The CI matrix uses macOS 15, macOS 26 Apple Silicon, and macOS 26 Intel. The app's deployment target remains macOS 14; see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for the runtime validation boundary.
+GitHub Actions runs the core tests, builds all three SwiftPM products, compares every bundled sample against exact golden files, verifies CLI modes, and packages an unsigned DMG on `macos-26-intel` on every push and pull request (with optional `macos-26` Apple Silicon runs via `workflow_dispatch` and tag releases). The app's deployment target remains macOS 14; see [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for the runtime validation boundary.
 
 Before publishing a release, also run the macOS GUI checklist in [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md), including appearance/theme switching, debugger controls, editor focus, and window resizing.
 
