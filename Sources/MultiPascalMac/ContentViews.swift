@@ -258,7 +258,7 @@ struct ContentView: View {
     private var inspectorPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                inspectorCard(title: "Debugger", icon: "ladybug.fill", tint: MPTheme.purple) {
+                inspectorCard(title: "Debugger", icon: "ladybug.fill", tint: MPTheme.blue) {
                     if let summary = model.pauseSummary {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "pause.circle.fill").foregroundStyle(MPTheme.orange)
@@ -372,7 +372,7 @@ struct ContentView: View {
                     }
                 }
                 Divider()
-                inspectorCard(title: "Breakpoints", icon: "circle.fill", tint: MPTheme.orange) {
+                inspectorCard(title: "Breakpoints", icon: "circle.fill", tint: MPTheme.blue) {
                     HStack(spacing: 7) {
                         TextField("Line", text: $model.breakpointText)
                             .textFieldStyle(.roundedBorder)
@@ -386,7 +386,7 @@ struct ContentView: View {
                             Image(systemName: "plus")
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(MPTheme.orange)
+                        .tint(MPTheme.blue)
                         .help("Add a breakpoint to an executable source line")
                         .disabled(model.isRunning)
                     }

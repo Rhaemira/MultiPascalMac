@@ -30,8 +30,8 @@ Multi-Pascal Mac combines a Pascal-family source editor, compiler front end, int
 ### A focused programming workspace
 
 - Native source editor with themed line-number gutter, syntax highlighting, breakpoints, search, and source-line navigation.
-- Four editor color themes: **Xcode Dark**, **Xcode Light**, **Monokai**, and **Solarized Dark**.
-- Independent **System / Light / Dark** application appearance and **Blue / Purple / Emerald / Graphite** accent choices. Preferences persist between launches.
+- Eight editor color themes: **Xcode Dark**, **Xcode Light**, **Midnight**, **Nord**, **Dracula**, **Monokai**, **Solarized Dark**, and **Solarized Light**.
+- Independent **System / Light / Dark** application appearance and **Blue / Purple / Emerald / Rose / Amber / Graphite** accent choices. Preferences persist between launches.
 - Minimalist unified macOS toolbar with subtle Liquid Glass status pills (macOS 26+, with translucent material fallback on macOS 14–15), translucent hairline-separated Inspector (`⌘⌥I`), categorized Samples menus, and quick Copy/Save Log actions.
 - Configurable editor font family and size, with ⌘+ / ⌘− zoom shortcuts and ⌘0 reset.
 

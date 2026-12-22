@@ -26,28 +26,80 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    Picker("Accent color", selection: $preferences.accent) {
-                        ForEach(MPPreferences.Accent.allCases) { accent in
-                            HStack(spacing: 6) {
-                                Circle().fill(accent.color).frame(width: 9, height: 9)
-                                Text(accent.rawValue)
+
+                    HStack(spacing: 10) {
+                        Text("Accent")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        HStack(spacing: 10) {
+                            ForEach(MPPreferences.Accent.allCases) { accent in
+                                Button {
+                                    preferences.accent = accent
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(accent.color)
+                                            .frame(width: 22, height: 22)
+                                        if preferences.accent == accent {
+                                            Circle()
+                                                .strokeBorder(Color.white, lineWidth: 2)
+                                                .frame(width: 22, height: 22)
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(accent.rawValue)
+                                .accessibilityLabel(accent.rawValue)
                             }
-                            .tag(accent)
                         }
                     }
-                    .pickerStyle(.segmented)
                 }
                 .padding(.top, 5)
             }
 
             GroupBox("Source editor") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Picker("Editor theme", selection: $preferences.editorTheme) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], spacing: 8) {
                         ForEach(MPPreferences.EditorTheme.allCases) { theme in
-                            Text(theme.rawValue).tag(theme)
+                            let palette = MPCodePalette(theme: theme)
+                            let selected = preferences.editorTheme == theme
+                            Button {
+                                preferences.editorTheme = theme
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 4) {
+                                        Circle().fill(Color(nsColor: palette.keyword)).frame(width: 7, height: 7)
+                                        Circle().fill(Color(nsColor: palette.builtin)).frame(width: 7, height: 7)
+                                        Circle().fill(Color(nsColor: palette.string)).frame(width: 7, height: 7)
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(preferences.accentColor)
+                                        }
+                                    }
+                                    Text(theme.rawValue)
+                                        .font(.caption.weight(selected ? .semibold : .medium))
+                                        .foregroundStyle(Color(nsColor: palette.foreground))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(nsColor: palette.background), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(selected ? preferences.accentColor : Color.primary.opacity(0.14),
+                                                lineWidth: selected ? 1.8 : 0.75)
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .pickerStyle(.segmented)
 
                     HStack(spacing: 10) {
                         Text("Font")
@@ -97,56 +149,32 @@ struct SettingsView: View {
     }
 
     private var editorPreview: some View {
-        let palette = EditorPreviewPalette(theme: preferences.editorTheme)
+        let palette = MPCodePalette(theme: preferences.editorTheme)
         return VStack(alignment: .leading, spacing: 3) {
-            Text("FORALL i := 1 TO 8 DO")
-                .foregroundStyle(palette.keyword)
+            HStack(spacing: 0) {
+                Text("forall ").foregroundStyle(Color(nsColor: palette.keyword))
+                Text("i := ").foregroundStyle(Color(nsColor: palette.foreground))
+                Text("1 ").foregroundStyle(Color(nsColor: palette.number))
+                Text("to ").foregroundStyle(Color(nsColor: palette.keyword))
+                Text("8 ").foregroundStyle(Color(nsColor: palette.number))
+                Text("do").foregroundStyle(Color(nsColor: palette.keyword))
+            }
             Text("  a[i] := i * i;")
-                .foregroundStyle(palette.foreground)
-            Text("  writeln('ready');")
-                .foregroundStyle(palette.string)
+                .foregroundStyle(Color(nsColor: palette.foreground))
+            HStack(spacing: 0) {
+                Text("  writeln").foregroundStyle(Color(nsColor: palette.builtin))
+                Text("(").foregroundStyle(Color(nsColor: palette.foreground))
+                Text("'ready'").foregroundStyle(Color(nsColor: palette.string))
+                Text(");").foregroundStyle(Color(nsColor: palette.foreground))
+            }
         }
         .font(.custom(preferences.editorFontFamily.postScriptName,
                       size: CGFloat(preferences.editorFontSize)))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .background(palette.background, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(palette.foreground.opacity(0.15)))
+        .background(Color(nsColor: palette.background), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color(nsColor: palette.foreground).opacity(0.15)))
         .animation(.easeInOut(duration: 0.15), value: preferences.editorTheme)
-    }
-}
-
-private struct EditorPreviewPalette {
-    let theme: MPPreferences.EditorTheme
-    var background: Color {
-        switch theme {
-        case .xcodeDark: return Color(red: 0.12, green: 0.13, blue: 0.16)
-        case .xcodeLight: return Color(red: 0.98, green: 0.98, blue: 0.99)
-        case .monokai: return Color(red: 0.16, green: 0.16, blue: 0.14)
-        case .solarizedDark: return Color(red: 0.00, green: 0.17, blue: 0.21)
-        }
-    }
-    var foreground: Color {
-        switch theme {
-        case .xcodeDark: return Color(red: 0.88, green: 0.89, blue: 0.92)
-        case .xcodeLight: return Color(red: 0.18, green: 0.19, blue: 0.22)
-        case .monokai: return Color(red: 0.97, green: 0.96, blue: 0.90)
-        case .solarizedDark: return Color(red: 0.51, green: 0.58, blue: 0.59)
-        }
-    }
-    var keyword: Color {
-        switch theme {
-        case .monokai: return Color(red: 0.98, green: 0.15, blue: 0.39)
-        case .solarizedDark: return Color(red: 0.52, green: 0.60, blue: 0.00)
-        default: return Color(red: 0.75, green: 0.49, blue: 0.94)
-        }
-    }
-    var string: Color {
-        switch theme {
-        case .monokai: return Color(red: 0.90, green: 0.86, blue: 0.45)
-        case .solarizedDark: return Color(red: 0.16, green: 0.63, blue: 0.60)
-        default: return Color(red: 0.40, green: 0.75, blue: 0.55)
-        }
     }
 }
 #endif

@@ -248,7 +248,7 @@ struct InputView: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .tint(MPTheme.purple)
+                .tint(MPTheme.blue)
                 .disabled(model.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(16)
@@ -362,26 +362,32 @@ struct MultiPascalCommands: Commands {
                 .keyboardShortcut("s", modifiers: [.command, .shift])
         }
 
-        CommandMenu("Editor") {
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") { model.showingSettings = true }
+                .keyboardShortcut(",", modifiers: .command)
+            Button("Simulation Parameters…") { model.showingParameters = true }
+                .keyboardShortcut(",", modifiers: [.command, .option])
+                .disabled(model.isRunning)
+        }
+
+        CommandGroup(after: .toolbar) {
+            Divider()
+            ForEach(MPWinAppModel.ResultsTab.allCases) { tab in
+                Button(tab.rawValue) { model.selectedTab = tab }
+            }
+            Divider()
             Button("Increase Editor Font Size") {
                 MPPreferences.shared.increaseEditorFontSize()
             }
             .keyboardShortcut("+", modifiers: .command)
-            .help("Increase source editor text size (⌘+)")
-
             Button("Decrease Editor Font Size") {
                 MPPreferences.shared.decreaseEditorFontSize()
             }
             .keyboardShortcut("-", modifiers: .command)
-            .help("Decrease source editor text size (⌘−)")
-
-            Divider()
-
             Button("Reset Editor Font Size") {
                 MPPreferences.shared.resetEditorFontSize()
             }
             .keyboardShortcut("0", modifiers: .command)
-            .help("Restore the default 13-point editor size (⌘0)")
         }
 
         CommandMenu("Run") {
@@ -404,15 +410,21 @@ struct MultiPascalCommands: Commands {
                 .disabled(!model.isRunning)
             Button("Reset") { model.reset() }
                 .disabled(model.isRunning)
-        }
-
-        CommandMenu("Input") {
-            Button("Enter / Edit Input") { model.openInputSheet() }
-                .disabled(model.isRunning)
-            Button("Load Input File…") { model.loadInputFile() }
-                .disabled(model.isRunning)
-            Button("Clear Input") { model.clearInput() }
-                .disabled(model.isRunning)
+            Divider()
+            Menu("Input") {
+                Button("Enter / Edit Input…") { model.openInputSheet() }
+                    .disabled(model.isRunning)
+                Button("Load Input File…") { model.loadInputFile() }
+                    .disabled(model.isRunning)
+                Button("Clear Input") { model.clearInput() }
+                    .disabled(model.isRunning)
+            }
+            Menu("Breakpoints") {
+                Button("Add Breakpoint") { model.addBreakpoint() }
+                    .disabled(model.isRunning)
+                Button("Clear Breakpoints") { model.clearBreakpoints() }
+                    .disabled(model.isRunning)
+            }
         }
 
         CommandMenu("Samples") {
@@ -424,24 +436,6 @@ struct MultiPascalCommands: Commands {
                     }
                 }
             }
-        }
-
-        CommandMenu("Debug") {
-            Button("Add Breakpoint") { model.addBreakpoint() }
-                .disabled(model.isRunning)
-            Button("Clear Breakpoints") { model.clearBreakpoints() }
-                .disabled(model.isRunning)
-        }
-
-        CommandMenu("View") {
-            ForEach(MPWinAppModel.ResultsTab.allCases) { tab in
-                Button(tab.rawValue) { model.selectedTab = tab }
-            }
-        }
-
-        CommandMenu("Settings") {
-            Button("Simulation Parameters") { model.showingParameters = true }
-                .disabled(model.isRunning)
         }
 
         CommandGroup(replacing: .help) {

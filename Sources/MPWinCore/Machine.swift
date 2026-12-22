@@ -234,6 +234,8 @@ final class Process {
     var unjoinedForkChildren: [Int] = []
     var executedStatements = 0
     var createdAt = 0
+    /// Processor clock at which this process terminated (for causal FORALL/JOIN barriers).
+    var finishedAt = 0
     var sequentialTime = 0
     var ports: [MemoryRef] = []
     var forallContinuation: ForallContinuation?
@@ -1182,6 +1184,10 @@ public final class Machine: @unchecked Sendable {
         }
         process.pendingWakeAt = wakeAt
         process.durationStartClock = start
+        if !process.sequential {
+            metrics.sequentialTime += units
+            process.sequentialTime += units
+        }
         throw Suspend.block(.duration, readyAt: wakeAt)
     }
 
@@ -1297,6 +1303,11 @@ public final class Machine: @unchecked Sendable {
             if alive > 0 {
                 throw Suspend.block(.forall(remaining: alive), readyAt: nil)
             }
+            let parentProcessor = activityProcessorIndex(for: process)
+            for id in pending where id < processes.count {
+                processorClocks[parentProcessor] = max(processorClocks[parentProcessor], processes[id].finishedAt)
+            }
+            updateParallelTimeMetric()
             process.waitingForForallChildren = nil
             advance(process)
             return
@@ -1368,6 +1379,8 @@ public final class Machine: @unchecked Sendable {
             if let processorExpression = op.processor {
                 let requested = try evaluate(processorExpression, child).asInteger ?? child.processor
                 child.processor = try validatedProcessor(requested)
+                let parentProcessor = activityProcessorIndex(for: process)
+                processorClocks[child.processor] = max(processorClocks[child.processor], processorClocks[parentProcessor])
             }
             child.ports = try resolvePorts(op.ports, evaluatorProcess: child, receiverID: child.id)
             // Those expressions ran outside any statement of the child; don't let the
@@ -1414,6 +1427,11 @@ public final class Machine: @unchecked Sendable {
             if alive > 0 {
                 throw Suspend.block(.forall(remaining: alive), readyAt: nil)
             }
+            let parentProcessor = activityProcessorIndex(for: process)
+            for id in pending where id < processes.count {
+                processorClocks[parentProcessor] = max(processorClocks[parentProcessor], processes[id].finishedAt)
+            }
+            updateParallelTimeMetric()
             process.waitingForForallChildren = nil
             return
         }
@@ -1470,6 +1488,10 @@ public final class Machine: @unchecked Sendable {
                             frame: frame, processor: processor, slice: timing.contextSwitchLimit)
             child.createdAt = time
             child.lastLine = callee.location.line
+            let parentProcessor = activityProcessorIndex(for: process)
+            if processor >= 0 && processor < processorClocks.count {
+                processorClocks[processor] = max(processorClocks[processor], processorClocks[parentProcessor])
+            }
             processes.append(child)
             do {
                 child.ports = try resolvePorts(op.ports, evaluatorProcess: process, receiverID: child.id)
@@ -1577,6 +1599,10 @@ public final class Machine: @unchecked Sendable {
                             frame: frame, processor: processor,
                             slice: timing.contextSwitchLimit)
         child.createdAt = time
+        let parentProcessor = activityProcessorIndex(for: parent)
+        if processor >= 0 && processor < processorClocks.count {
+            processorClocks[processor] = max(processorClocks[processor], processorClocks[parentProcessor])
+        }
         child.ports = ports
         processes.append(child)
         runQueue.append(child.id)
@@ -1623,7 +1649,10 @@ public final class Machine: @unchecked Sendable {
         if let terminatedIndex = process.unjoinedForkChildren.firstIndex(where: {
             $0 < processes.count && processes[$0].terminated
         }) {
-            process.unjoinedForkChildren.remove(at: terminatedIndex)
+            let childID = process.unjoinedForkChildren.remove(at: terminatedIndex)
+            let parentProcessor = activityProcessorIndex(for: process)
+            processorClocks[parentProcessor] = max(processorClocks[parentProcessor], processes[childID].finishedAt)
+            updateParallelTimeMetric()
             return
         }
         throw Suspend.block(.join(remaining: process.unjoinedForkChildren.count), readyAt: nil)
@@ -1673,6 +1702,8 @@ public final class Machine: @unchecked Sendable {
             let line = frame.op < routine.lines.count ? routine.lines[frame.op] : 0
             if line > 0 { process.lastLine = line }
         }
+        let procIndex = activityProcessorIndex(for: process)
+        process.finishedAt = processorClocks[procIndex]
         process.state = .terminated
         process.blockReason = nil
         process.waitingOn = nil

@@ -92,8 +92,8 @@ public struct TimingModel: Sendable, Equatable {
         case .dispose: return disposeStatement
         case .lock: return lockAcquire
         case .unlock: return spinlockOperation
-        case .join, .seqoff, .seqon: return synchronization
-        case .forall, .fork, .spawnEnd: return processCreation
+        case .join, .seqoff, .seqon: return 0
+        case .forall, .fork, .spawnEnd: return 0
         case .declareBlock, .enterScope, .leaveScope, .leaveBlock, .noop: return 0
         }
     }

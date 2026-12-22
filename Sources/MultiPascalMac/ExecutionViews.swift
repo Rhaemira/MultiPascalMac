@@ -269,10 +269,10 @@ struct MetricsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 175), spacing: 12)], spacing: 12) {
                     MetricCard(title: "Speedup", value: speedup.map { String(format: "%.2f×", $0) } ?? "—", caption: "Sequential ÷ parallel", icon: "gauge.with.dots.needle.50percent", tint: MPTheme.blue)
-                    MetricCard(title: "Efficiency", value: efficiencyPercent.map { String(format: "%.0f%%", $0) } ?? "—", caption: "Speedup ÷ processors used", icon: "bolt.circle", tint: .teal)
-                    MetricCard(title: "Simulated parallel time", value: "\(model.metrics.parallelTime)", caption: "Busiest virtual processor", icon: "clock", tint: MPTheme.mint)
-                    MetricCard(title: "Sequential time", value: "\(model.metrics.sequentialTime)", caption: "Estimated serial work", icon: "arrow.left.arrow.right", tint: MPTheme.purple)
-                    MetricCard(title: "Processors", value: "\(model.usedProcessorCount)", caption: "Actually used", icon: "cpu", tint: MPTheme.orange)
+                    MetricCard(title: "Efficiency", value: efficiencyPercent.map { String(format: "%.0f%%", $0) } ?? "—", caption: "Speedup ÷ processors used", icon: "bolt.circle", tint: MPTheme.blue)
+                    MetricCard(title: "Simulated parallel time", value: "\(model.metrics.parallelTime)", caption: "Busiest virtual processor", icon: "clock", tint: MPTheme.blue)
+                    MetricCard(title: "Sequential time", value: "\(model.metrics.sequentialTime)", caption: "Estimated serial work", icon: "arrow.left.arrow.right", tint: MPTheme.blue)
+                    MetricCard(title: "Processors", value: "\(model.usedProcessorCount)", caption: "Actually used", icon: "cpu", tint: MPTheme.blue)
                 }
 
                 HStack(alignment: .top, spacing: 12) {

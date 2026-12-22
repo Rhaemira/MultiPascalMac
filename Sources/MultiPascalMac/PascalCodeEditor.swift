@@ -355,72 +355,105 @@ private final class PascalNSTextView: NSTextView {
     }
 }
 
-private struct MPCodePalette {
+struct MPCodePalette {
     let theme: MPPreferences.EditorTheme
     private func color(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> NSColor {
         NSColor(calibratedRed: red, green: green, blue: blue, alpha: 1)
+    }
+    var isLight: Bool {
+        theme == .xcodeLight || theme == .solarizedLight
     }
     var background: NSColor {
         switch theme {
         case .xcodeDark: return color(0.12, 0.13, 0.16)
         case .xcodeLight: return color(0.99, 0.99, 1.00)
+        case .midnightGlass: return color(0.08, 0.10, 0.15)
+        case .nord: return color(0.18, 0.20, 0.25)
+        case .dracula: return color(0.16, 0.16, 0.21)
         case .monokai: return color(0.16, 0.16, 0.14)
         case .solarizedDark: return color(0.00, 0.17, 0.21)
+        case .solarizedLight: return color(0.99, 0.96, 0.89)
         }
     }
     var foreground: NSColor {
         switch theme {
         case .xcodeDark: return color(0.88, 0.89, 0.92)
         case .xcodeLight: return color(0.16, 0.17, 0.20)
+        case .midnightGlass: return color(0.88, 0.92, 0.97)
+        case .nord: return color(0.85, 0.87, 0.91)
+        case .dracula: return color(0.97, 0.97, 0.95)
         case .monokai: return color(0.97, 0.96, 0.90)
         case .solarizedDark: return color(0.51, 0.58, 0.59)
+        case .solarizedLight: return color(0.39, 0.48, 0.51)
         }
     }
     var keyword: NSColor {
         switch theme {
+        case .xcodeDark: return color(0.99, 0.37, 0.64)
+        case .xcodeLight: return color(0.61, 0.14, 0.58)
+        case .midnightGlass: return color(0.49, 0.72, 1.00)
+        case .nord: return color(0.51, 0.63, 0.76)
+        case .dracula: return color(1.00, 0.47, 0.78)
         case .monokai: return color(0.98, 0.15, 0.39)
-        case .solarizedDark: return color(0.52, 0.60, 0.00)
-        default: return color(0.74, 0.49, 0.94)
+        case .solarizedDark, .solarizedLight: return color(0.52, 0.60, 0.00)
         }
     }
     var builtin: NSColor {
         switch theme {
+        case .xcodeDark: return color(0.42, 0.73, 0.98)
+        case .xcodeLight: return color(0.11, 0.42, 0.72)
+        case .midnightGlass: return color(0.38, 0.86, 0.86)
+        case .nord: return color(0.53, 0.75, 0.82)
+        case .dracula: return color(0.55, 0.91, 0.99)
         case .monokai: return color(0.40, 0.82, 0.90)
-        case .solarizedDark: return color(0.15, 0.55, 0.82)
-        default: return color(0.30, 0.68, 0.96)
+        case .solarizedDark, .solarizedLight: return color(0.15, 0.55, 0.82)
         }
     }
     var directive: NSColor {
         switch theme {
+        case .midnightGlass: return color(0.75, 0.58, 0.98)
+        case .nord: return color(0.71, 0.56, 0.68)
+        case .dracula: return color(0.74, 0.58, 0.98)
         case .monokai: return color(0.68, 0.51, 0.95)
-        case .solarizedDark: return color(0.83, 0.20, 0.45)
+        case .solarizedDark, .solarizedLight: return color(0.83, 0.20, 0.45)
         default: return color(0.83, 0.40, 0.65)
         }
     }
     var number: NSColor {
         switch theme {
+        case .midnightGlass: return color(0.98, 0.72, 0.38)
+        case .nord: return color(0.71, 0.56, 0.68)
+        case .dracula: return color(0.74, 0.58, 0.98)
         case .monokai: return color(0.99, 0.59, 0.25)
-        case .solarizedDark: return color(0.80, 0.29, 0.09)
-        default: return color(0.90, 0.58, 0.24)
+        case .solarizedDark, .solarizedLight: return color(0.80, 0.29, 0.09)
+        default: return color(0.84, 0.54, 0.22)
         }
     }
     var string: NSColor {
         switch theme {
+        case .xcodeDark: return color(0.99, 0.42, 0.36)
+        case .xcodeLight: return color(0.77, 0.10, 0.09)
+        case .midnightGlass: return color(0.44, 0.85, 0.62)
+        case .nord: return color(0.64, 0.75, 0.55)
+        case .dracula: return color(0.95, 0.98, 0.55)
         case .monokai: return color(0.90, 0.86, 0.45)
-        case .solarizedDark: return color(0.16, 0.63, 0.60)
-        default: return color(0.35, 0.73, 0.53)
+        case .solarizedDark, .solarizedLight: return color(0.16, 0.63, 0.60)
         }
     }
     var comment: NSColor {
         switch theme {
-        case .xcodeDark: return color(0.48, 0.51, 0.56)
-        case .xcodeLight: return color(0.48, 0.50, 0.54)
+        case .xcodeDark: return color(0.48, 0.52, 0.57)
+        case .xcodeLight: return color(0.45, 0.49, 0.54)
+        case .midnightGlass: return color(0.42, 0.49, 0.60)
+        case .nord: return color(0.38, 0.43, 0.53)
+        case .dracula: return color(0.38, 0.45, 0.64)
         case .monokai: return color(0.52, 0.52, 0.47)
         case .solarizedDark: return color(0.39, 0.48, 0.48)
+        case .solarizedLight: return color(0.58, 0.63, 0.63)
         }
     }
     var activeLine: NSColor {
-        theme == .xcodeLight ? color(0.20, 0.44, 0.90) : color(0.35, 0.55, 0.95)
+        isLight ? color(0.20, 0.44, 0.90) : color(0.35, 0.55, 0.95)
     }
     var focusLine: NSColor { color(0.96, 0.68, 0.20) }
     var diagnosticLine: NSColor { color(0.91, 0.22, 0.25) }

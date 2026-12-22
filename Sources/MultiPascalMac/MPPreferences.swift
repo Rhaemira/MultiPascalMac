@@ -9,10 +9,12 @@ import SwiftUI
 enum MPAccentColors {
     static func color(for rawValue: String?) -> Color {
         switch rawValue {
-        case "Purple": return Color(red: 0.55, green: 0.31, blue: 0.94)
-        case "Emerald": return Color(red: 0.08, green: 0.62, blue: 0.43)
-        case "Graphite": return Color(red: 0.38, green: 0.42, blue: 0.48)
-        default: return Color(red: 0.18, green: 0.43, blue: 1.00)
+        case "Purple": return Color(red: 0.56, green: 0.34, blue: 0.94)
+        case "Emerald": return Color(red: 0.10, green: 0.65, blue: 0.46)
+        case "Rose": return Color(red: 0.90, green: 0.27, blue: 0.45)
+        case "Amber": return Color(red: 0.90, green: 0.56, blue: 0.14)
+        case "Graphite": return Color(red: 0.44, green: 0.48, blue: 0.54)
+        default: return Color(red: 0.18, green: 0.46, blue: 0.98)
         }
     }
 }
@@ -36,8 +38,12 @@ final class MPPreferences: ObservableObject {
     enum EditorTheme: String, CaseIterable, Identifiable {
         case xcodeDark = "Xcode Dark"
         case xcodeLight = "Xcode Light"
+        case midnightGlass = "Midnight"
+        case nord = "Nord"
+        case dracula = "Dracula"
         case monokai = "Monokai"
         case solarizedDark = "Solarized Dark"
+        case solarizedLight = "Solarized Light"
         var id: String { rawValue }
     }
 
@@ -45,6 +51,8 @@ final class MPPreferences: ObservableObject {
         case blue = "Blue"
         case purple = "Purple"
         case emerald = "Emerald"
+        case rose = "Rose"
+        case amber = "Amber"
         case graphite = "Graphite"
         var id: String { rawValue }
         var color: Color { MPAccentColors.color(for: rawValue) }
